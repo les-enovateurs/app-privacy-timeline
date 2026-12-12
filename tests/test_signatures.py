@@ -161,3 +161,60 @@ def test_une_correction_orpheline_est_consignee_et_sautee(tmp_path):
 def test_sans_fichier_de_corrections_rien_ne_change(tmp_path):
     trackers, version = signatures.load(fichier_catalogue(tmp_path), tmp_path / "absent.json")
     assert "+corr" not in version and len(trackers) == 1
+
+
+def test_a_declared_narrowing_replaces_the_upstream_signature(tmp_path):
+    """Pangle searched for `com.bytedance` and counted ByteDance's hook libraries as ads."""
+    narrowing = {"corrections": [{
+        "id": 1, "name": "T1", "narrows": True, "upstream_signature": "com.ancien",
+        "code_signature": r"com\.ancien\.ads", "why": "signature trop large",
+        "observed_in": ["com.app.x 1.0"], "false_positive_in": ["com.app.y 1.0"]}]}
+    trackers, _ = signatures.load(fichier_catalogue(tmp_path), corrections(tmp_path, narrowing))
+    assert signatures.detect(["com.ancien.hook.Hook"], trackers).tracker_ids == []
+    assert signatures.detect(["com.ancien.ads.Banner"], trackers).tracker_ids == [1]
+
+
+def test_a_narrowing_without_a_false_positive_is_refused(tmp_path):
+    narrowing = {"corrections": [{**CORRECTION["corrections"][0], "narrows": True,
+                                  "code_signature": r"com\.nouveau\."}]}
+    with pytest.raises(signatures.CatalogError, match="aucun faux positif"):
+        signatures.load(fichier_catalogue(tmp_path), corrections(tmp_path, narrowing))
+
+
+RETRACTION = {"retractions": [{"id": 9, "handle": "app", "versions": ["1.0"],
+                               "why": "classes absentes du binaire", "checked_at": "2026-12-12"}]}
+
+
+def test_a_retraction_removes_the_tracker_from_that_version_only(tmp_path):
+    retractions = signatures.load_retractions(corrections(tmp_path, RETRACTION))
+    rows = [{"handle": "app", "version_name": v, "trackers": [{"id": 9}, {"id": 2}]}
+            for v in ("1.0", "2.0")]
+    out = signatures.retract(rows, retractions)
+    assert [[t["id"] for t in r["trackers"]] for r in out] == [[2], [9, 2]]
+    assert rows[0]["trackers"] == [{"id": 9}, {"id": 2}]
+    assert signatures.retracted_ids("app", retractions) == {9}
+
+
+def test_a_retraction_without_a_reason_is_refused(tmp_path):
+    muette = {"retractions": [{"id": 9, "handle": "app", "versions": ["1.0"]}]}
+    with pytest.raises(signatures.CatalogError, match="retrait sans motif"):
+        signatures.load_retractions(corrections(tmp_path, muette))
+
+
+def test_an_excluded_binary_leaves_the_series(tmp_path):
+    """Pinterest's ChromeOS build is a 0.2 MB web wrapper, not the app."""
+    doc = {"retractions": [{"handle": "app", "versions": ["9.0"], "exclude": True,
+                            "why": "lanceur web", "checked_at": "2026-12-12"}]}
+    retractions = signatures.load_retractions(corrections(tmp_path, doc))
+    rows = [{"handle": "app", "version_name": v, "trackers": []} for v in ("1.0", "9.0")]
+    assert [r["version_name"] for r in signatures.retract(rows, retractions)] == ["1.0"]
+
+
+def test_an_unreadable_binary_is_not_published_as_tracker_free(tmp_path):
+    """KidiConnect's code is encrypted: an empty list there means not looked at."""
+    doc = {"retractions": [{"handle": "app", "versions": ["1.0"], "unreadable": True,
+                            "why": "code chiffré", "checked_at": "2026-12-12"}]}
+    retractions = signatures.load_retractions(corrections(tmp_path, doc))
+    row, = signatures.retract([{"handle": "app", "version_name": "1.0", "trackers": []}],
+                              retractions)
+    assert "trackers_not_analyzed" in row["quality_flags"]

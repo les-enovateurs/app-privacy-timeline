@@ -304,3 +304,11 @@ def test_une_fiche_sans_pisteur_ne_retient_rien():
     fields = {"trackers": [1], "version": "2.0"}
     sortie, retenus = project.hold_removals(None, fields, [statique("2.0", [1])])
     assert sortie["trackers"] == [1] and retenus == []
+
+
+def test_a_retracted_tracker_leaves_the_fiche():
+    """A retracted tracker was never in the app: its absence is not a removal to hold."""
+    fields = {"trackers": [1], "version": "2.0"}
+    sortie, retenus = project.hold_removals({"trackers": [1, 9]}, fields,
+                                            [statique("2.0", [1])], retracted={9})
+    assert sortie["trackers"] == [1] and retenus == []

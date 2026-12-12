@@ -11,7 +11,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from . import store
+from . import signatures, store
 from .analyze import reference_densities
 
 
@@ -147,7 +147,13 @@ def build_delta(prev: dict, cur: dict) -> dict:
     }
 
 
-def deltas_for(root: Path, handle: str) -> list[dict]:
+def series(root: Path, handle: str, retractions: signatures.Retractions) -> list[dict]:
+    """A series as it is read for publishing: oldest first, retracted trackers removed."""
+    return sorted(signatures.retract(store.read(root, handle), retractions), key=_sort_key)
+
+
+def deltas_for(root: Path, handle: str,
+               retractions: signatures.Retractions | None = None) -> list[dict]:
     """Deltas entre snapshots consécutifs d'une série, du plus ancien au plus récent."""
-    series = sorted(store.read(root, handle), key=_sort_key)
-    return [build_delta(a, b) for a, b in zip(series, series[1:])]
+    points = series(root, handle, retractions or {})
+    return [build_delta(a, b) for a, b in zip(points, points[1:])]
