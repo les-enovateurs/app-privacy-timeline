@@ -114,8 +114,8 @@ def projection(series: list[dict]) -> tuple[dict | None, str | None]:
     return fields_for(snap), None
 
 
-def hold_removals(existing: dict | None, fields: dict,
-                  series: list[dict]) -> tuple[dict, list[int]]:
+def hold_removals(existing: dict | None, fields: dict, series: list[dict],
+                  retracted: set[int] = frozenset()) -> tuple[dict, list[int]]:
     """Ne retirer un pisteur d'une fiche que si son absence est comparable à sa présence.
 
     Le cas mesuré le 2026-09-10 : Vinted passe de 27 pisteurs (rapport Exodus, catalogue
@@ -144,7 +144,9 @@ def hold_removals(existing: dict | None, fields: dict,
     republiant.
     """
     publiés = set(fields["trackers"])
-    connus = {int(t) for t in (existing or {}).get("trackers") or []}
+    # A retracted tracker was never in the app: a binary check proved the detection
+    # false, so the absence is not a removal to hold back.
+    connus = {int(t) for t in (existing or {}).get("trackers") or []} - retracted
     retirés = connus - publiés
     if not retirés:
         return fields, []

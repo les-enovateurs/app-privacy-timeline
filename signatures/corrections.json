@@ -7,7 +7,11 @@
    "upstream_signature": "com.appboy",
    "code_signature": "com.appboy|com\\.braze\\.|bo\\.app\\.",
    "why": "Appboy est devenu Braze en 2017 et le SDK a été renommé. La signature d'Exodus ne cherche plus que l'ancien nom : trois applications du corpus embarquent `com.braze` sans qu'aucune ne soit comptée. `bo.app` est le package interne du SDK, présent dans les mêmes binaires.",
-   "observed_in": ["com.comuto 6.29.1", "com.grindrapp.android 26.15.1", "fr.vinted 26.34.1"],
+   "observed_in": [
+    "com.comuto 6.29.1",
+    "com.grindrapp.android 26.15.1",
+    "fr.vinted 26.34.1"
+   ],
    "measured_at": "2026-09-10"
   },
   {
@@ -16,7 +20,11 @@
    "upstream_signature": "com.vungle.publisher.|com.vungle.warren.",
    "code_signature": "com.vungle.publisher.|com.vungle.warren.|com\\.vungle\\.",
    "why": "Vungle (Liftoff) a remplacé `com.vungle.warren` par `com.vungle.ads` à partir du SDK 7. Les deux anciens préfixes ne trouvent plus rien, et trois applications du corpus embarquent le nouveau. Le préfixe retenu est `com.vungle.` et non `com.vungle.ads.` : les adaptateurs de médiation (`com.vungle.mediation`) sont du code Vungle tout autant, et les laisser dehors produirait un candidat de plus pour le même éditeur.",
-   "observed_in": ["com.comuto 6.29.1", "com.grindrapp.android 26.15.1", "fr.vinted 26.34.1"],
+   "observed_in": [
+    "com.comuto 6.29.1",
+    "com.grindrapp.android 26.15.1",
+    "fr.vinted 26.34.1"
+   ],
    "measured_at": "2026-09-10"
   },
   {
@@ -25,8 +33,130 @@
    "upstream_signature": "com.instabug.",
    "code_signature": "com.instabug.|ai\\.luciq\\.",
    "why": "Instabug a été renommé Luciq, et son SDK est passé de `com.instabug` à `ai.luciq`. La filiation se lit dans les binaires : les neuf modules d'Instabug relevés dans Reddit 2024.17.0 (`all`, `apm`, `bug`, `chat`, `crash`, `fatalhangs`, `featuresrequest`, `library`, `survey`) se retrouvent tous sous `ai.luciq`. Deux applications du corpus embarquent le nouveau nom et aucune n'était comptée ; `sessionreplay` et `screenrecording` y figurent.",
-   "observed_in": ["com.paypal.android.p2pmobile 10.12.0", "com.ticketmaster.mobile.android.na 301.0"],
+   "observed_in": [
+    "com.paypal.android.p2pmobile 10.12.0",
+    "com.ticketmaster.mobile.android.na 301.0"
+   ],
    "measured_at": "2026-09-23"
+  },
+  {
+   "id": 363,
+   "name": "Pangle",
+   "narrows": true,
+   "upstream_signature": "com.bytedance|com.pgl|com.pangle.global",
+   "code_signature": "com\\.bytedance\\.sdk\\.openadsdk|com\\.bytedance\\.sdk\\.component|com\\.bytedance\\.adsdk|com\\.pgl|com\\.pangle\\.global",
+   "why": "La signature d'Exodus cherche `com.bytedance`, c'est-à-dire tout code publié par ByteDance, et non la régie Pangle. Elle compte ainsi comme régie publicitaire ByteHook et ShadowHook (bibliothèques open source d'interception de code natif, embarquées par le SDK Tuya et par AliExpress) et le code propre de TikTok. La signature restreinte vise les paquets du SDK publicitaire (`openadsdk`, `component`, `adsdk`) ; elle garde toutes les détections du corpus qui portent ce code (87 binaires) et n'écarte que ceux qui n'en portent aucun.",
+   "observed_in": [
+    "com.comuto 6.42.0",
+    "com.badoo.mobile 5.495.0",
+    "com.block.juggle 11.1.8",
+    "com.duolingo 6.108.3",
+    "com.zhiliaoapp.musically 48.2.3"
+   ],
+   "false_positive_in": [
+    "com.lexibook.lexibox 1.0.9",
+    "com.lexibook.lexibox 1.1.0",
+    "ai.tedco.app 1.0.0",
+    "com.alibaba.aliexpresshd 8.180.6",
+    "com.zhiliaoapp.musically 36.5.4"
+   ],
+   "measured_at": "2026-12-12"
+  },
+  {
+   "id": 188,
+   "name": "Display",
+   "narrows": true,
+   "upstream_signature": "io.display.",
+   "code_signature": "(?m)^io\\.display\\.",
+   "why": "Les points de la signature d'Exodus sont des jokers et la recherche n'est pas ancrée : `io.display.` trouve « informat-io-n-display- » dans `com.airbnb.android.feat.pdp.importantinformationdisplay`, une classe d'affichage d'Airbnb. La signature est ancrée au début du nom de classe.",
+   "observed_in": [
+    "aucune détection vraie dans le corpus au 2026-12-12"
+   ],
+   "false_positive_in": [
+    "com.airbnb.android 26.37"
+   ],
+   "measured_at": "2026-12-12"
+  }
+ ],
+ "retractions": [
+  {
+   "id": 363,
+   "name": "Pangle",
+   "handle": "com.lexibook.lexibox",
+   "versions": [
+    "1.0.9",
+    "1.1.0"
+   ],
+   "why": "Contrôle classe par classe de l'inventaire du binaire (evidence/) : aucun paquet du SDK publicitaire Pangle (`com.bytedance.sdk.openadsdk`, `com.bytedance.sdk.component`, `com.bytedance.adsdk`, `com.pgl`). La détection venait de la signature `com.bytedance`, voir la correction du pisteur 363. S'applique à tous les snapshots de ces versions. Binaires 1.0.9 et 1.1.0 aussi ouverts à la main le 2026-12-12 : aucune chaîne openadsdk, pangle, pglstat, TTAdSdk ni com/pgl dans le code, le manifeste ou les bibliothèques natives.",
+   "checked_at": "2026-12-12"
+  },
+  {
+   "id": 363,
+   "name": "Pangle",
+   "handle": "ai.tedco.app",
+   "versions": [
+    "1.0.0"
+   ],
+   "why": "Contrôle classe par classe de l'inventaire du binaire (evidence/) : aucun paquet du SDK publicitaire Pangle (`com.bytedance.sdk.openadsdk`, `com.bytedance.sdk.component`, `com.bytedance.adsdk`, `com.pgl`). La détection venait de la signature `com.bytedance`, voir la correction du pisteur 363. S'applique à tous les snapshots de ces versions.",
+   "checked_at": "2026-12-12"
+  },
+  {
+   "id": 363,
+   "name": "Pangle",
+   "handle": "com.alibaba.aliexpresshd",
+   "versions": [
+    "8.154.6",
+    "8.170.2",
+    "8.170.5",
+    "8.172.0",
+    "8.173.3",
+    "8.175.4",
+    "8.177.3",
+    "8.177.6",
+    "8.179.3",
+    "8.180.1",
+    "8.180.6"
+   ],
+   "why": "Contrôle classe par classe de l'inventaire du binaire (evidence/) : aucun paquet du SDK publicitaire Pangle (`com.bytedance.sdk.openadsdk`, `com.bytedance.sdk.component`, `com.bytedance.adsdk`, `com.pgl`). La détection venait de la signature `com.bytedance`, voir la correction du pisteur 363. S'applique à tous les snapshots de ces versions.",
+   "checked_at": "2026-12-12"
+  },
+  {
+   "id": 363,
+   "name": "Pangle",
+   "handle": "com.zhiliaoapp.musically",
+   "versions": [
+    "36.5.4"
+   ],
+   "why": "Contrôle classe par classe de l'inventaire du binaire (evidence/) : aucun paquet du SDK publicitaire Pangle (`com.bytedance.sdk.openadsdk`, `com.bytedance.sdk.component`, `com.bytedance.adsdk`, `com.pgl`). La détection venait de la signature `com.bytedance`, voir la correction du pisteur 363. S'applique à tous les snapshots de ces versions.",
+   "checked_at": "2026-12-12"
+  },
+  {
+   "id": 188,
+   "name": "Display",
+   "handle": "com.airbnb.android",
+   "versions": [
+    "26.37"
+   ],
+   "why": "La seule classe qui déclenche la signature est `com.airbnb.android.feat.pdp.importantinformationdisplay`, une classe d'Airbnb, voir la correction du pisteur 188. Aucun paquet `io.display`.",
+   "checked_at": "2026-12-12"
+  },
+  {
+   "handle": "com.pinterest",
+   "versions": [
+    "2000000000.0.0-CrOS"
+   ],
+   "exclude": true,
+   "why": "Version ChromeOS servie par APKPure : 204 888 octets, aucune permission, aucun domaine hors www.example.com, code réduit à com.google.androidbrowserhelper (lanceur d'une page web). Ce n'est pas l'application Pinterest ; son numéro de version, le plus grand de la série, la faisait publier comme point de référence.",
+   "checked_at": "2026-12-12"
+  },
+  {
+   "handle": "com.vtech.mobile.kidiconnect.frfre",
+   "versions": [
+    "23.00.1827"
+   ],
+   "unreadable": true,
+   "why": "Code chiffré par un protecteur : 8 560 octets de dex, 226 méthodes, 8 classes (com.vtech.ProtectedMyApplication, ProtectedAppComponentFactory, MessageGuardException et deux classes au nom haché), 0 domaine. Le vrai code n'est pas lisible : la liste de pisteurs vide n'est pas un résultat.",
+   "checked_at": "2026-12-12"
   }
  ]
 }

@@ -27,6 +27,7 @@ SIGNATURES_PATH = ROOT / "signatures" / "trackers.json"
 ALLOWLIST_PATH = CODE_ROOT / "signatures" / "allowlist.txt"
 HOST_CLASSES_PATH = CODE_ROOT / "signatures" / "host-classes.txt"
 CORRECTIONS_PATH = CODE_ROOT / "signatures" / "corrections.json"
+RETRACTIONS = signatures.load_retractions(CORRECTIONS_PATH)
 EVIDENCE_ROOT = ROOT / "evidence"
 CANDIDATES_PATH = ROOT / "candidates.json"
 ENDPOINTS_PATH = ROOT / "endpoints.json"
@@ -283,7 +284,7 @@ def cmd_diff(args) -> int:
     entries = _select(corpus.load(CORPUS_PATH), args.app, args.all)
     total = 0
     for entry in entries:
-        deltas = diff.deltas_for(SNAPSHOT_ROOT, entry.handle)
+        deltas = diff.deltas_for(SNAPSHOT_ROOT, entry.handle, RETRACTIONS)
         total += len(deltas)
         for delta in deltas:
             print(json.dumps(delta, ensure_ascii=False, sort_keys=True))
@@ -583,7 +584,7 @@ def cmd_project(args) -> int:
 
     for entry in entries:
         totals["apps"] += 1
-        série = sorted(store.read(SNAPSHOT_ROOT, entry.handle), key=diff._sort_key)
+        série = diff.series(SNAPSHOT_ROOT, entry.handle, RETRACTIONS)
         fields, refus = project.projection(série)
         if refus:
             totals[refus] += 1
@@ -644,7 +645,8 @@ def _project_one(path: Path, entry, fields: dict, args, totals: dict,
         totals["errors"] += 1
         return {**ligne, "status": "error", "detail": f"fiche illisible : {exc}"}
 
-    fields, retenus = project.hold_removals(existing, fields, série)
+    fields, retenus = project.hold_removals(
+        existing, fields, série, signatures.retracted_ids(entry.handle, RETRACTIONS))
     if retenus:
         totals["held_removals"] += len(retenus)
         print(f"  · {path.name} : {len(retenus)} pisteur(s) gardé(s) sur la fiche — "
@@ -745,7 +747,7 @@ def cmd_export(args) -> int:
 
     for entry in entries:
         totals["apps"] += 1
-        série = sorted(store.read(SNAPSHOT_ROOT, entry.handle), key=diff._sort_key)
+        série = diff.series(SNAPSHOT_ROOT, entry.handle, RETRACTIONS)
         if not série:
             totals["no_snapshot"] += 1
             skipped.append({"slug": entry.slug, "handle": entry.handle,
@@ -755,7 +757,7 @@ def cmd_export(args) -> int:
             continue
 
         doc = export.app_document(
-            entry, série, diff.deltas_for(SNAPSHOT_ROOT, entry.handle),
+            entry, série, diff.deltas_for(SNAPSHOT_ROOT, entry.handle, RETRACTIONS),
             hosts=export.slice_for(entry.handle, hosts),
             accounts=export.slice_for(entry.handle, accounts),
             candidates=export.slice_for(entry.handle, cands))
@@ -865,13 +867,13 @@ def cmd_publish(args) -> int:
 
     for entry in entries:
         totals["apps"] += 1
-        série = sorted(store.read(SNAPSHOT_ROOT, entry.handle), key=diff._sort_key)
+        série = diff.series(SNAPSHOT_ROOT, entry.handle, RETRACTIONS)
         if not série:
             totals["no_snapshot"] += 1
             continue
 
         privé = export.app_document(
-            entry, série, diff.deltas_for(SNAPSHOT_ROOT, entry.handle),
+            entry, série, diff.deltas_for(SNAPSHOT_ROOT, entry.handle, RETRACTIONS),
             hosts=export.slice_for(entry.handle, hosts),
             accounts=export.slice_for(entry.handle, accounts),
             candidates=export.slice_for(entry.handle, cands))
@@ -1136,19 +1138,20 @@ def cmd_show(args) -> int:
 
     if args.app:
         entry = entries[0]
-        series = sorted(store.read(SNAPSHOT_ROOT, entry.handle), key=diff._sort_key)
+        series = diff.series(SNAPSHOT_ROOT, entry.handle, RETRACTIONS)
         if not series:
             print(f"{entry.slug} — aucun snapshot")
             return 0
         print(render.header(series))
         print()
-        for line in render.timeline(series, diff.deltas_for(SNAPSHOT_ROOT, entry.handle)):
+        deltas = diff.deltas_for(SNAPSHOT_ROOT, entry.handle, RETRACTIONS)
+        for line in render.timeline(series, deltas):
             print(line)
         return 0
 
     rows = [(entry.slug,
-             sorted(store.read(SNAPSHOT_ROOT, entry.handle), key=diff._sort_key),
-             diff.deltas_for(SNAPSHOT_ROOT, entry.handle))
+             diff.series(SNAPSHOT_ROOT, entry.handle, RETRACTIONS),
+             diff.deltas_for(SNAPSHOT_ROOT, entry.handle, RETRACTIONS))
             for entry in entries]
     for line in render.overview(rows):
         print(line)
