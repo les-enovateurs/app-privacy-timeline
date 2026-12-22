@@ -150,6 +150,15 @@
    "checked_at": "2026-12-12"
   },
   {
+   "handle": "com.linkedin.android",
+   "versions": [
+    "6.1.1"
+   ],
+   "exclude": true,
+   "why": "Paquet à part servi par APKPure sous le même identifiant : versionCode 111206000 et SDK cible 29 (Android 10), quand toutes les versions de la série courante (4.1.1196 à 4.1.1245) portent un versionCode autour de 215000 et un SDK cible 36 ou 37. Son numéro, le plus grand de la liste, le faisait passer pour la dernière version et bloquait la collecte depuis le 2026-09-11.",
+   "checked_at": "2026-12-22"
+  },
+  {
    "handle": "com.vtech.mobile.kidiconnect.frfre",
    "versions": [
     "23.00.1827"
