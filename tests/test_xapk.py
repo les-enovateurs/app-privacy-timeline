@@ -1,9 +1,7 @@
-"""Explosion d'un XAPK. Zip pur, aucun réseau, aucun androguard.
+"""Splitting a XAPK. Zip handling only: no network, no androguard.
 
-Les cas viennent des deux XAPK réels mesurés le 2026-09-09 : Carrefour 23.6.0, deux
-parts dont un split natif et pas d'icône ; la calculatrice de Simple Mobile Tools 5.12.0,
-dix-neuf parts dont une icône. Les noms de leurs membres sont ceux d'APKPure, pas ceux
-que le design supposait.
+Member names are the ones APKPure really uses, taken from two XAPKs: Carrefour 23.6.0 and
+Simple Mobile Tools' calculator 5.12.0.
 """
 
 import json
@@ -17,11 +15,11 @@ from conftest import (HANDLE_APK, LIB_BYTES, apk_variant, build_xapk, xapk_manif
 
 @pytest.fixture
 def parts(tmp_path):
-    """Un base et un split, sous les noms qu'emploie APKPure."""
-    atelier = tmp_path / "atelier"
-    atelier.mkdir()
-    base = apk_variant(atelier / f"{HANDLE_APK}.apk")
-    split = apk_variant(atelier / "config.arm64_v8a.apk",
+    """A base and a split, named the way APKPure names them."""
+    build = tmp_path / "build"
+    build.mkdir()
+    base = apk_variant(build / f"{HANDLE_APK}.apk")
+    split = apk_variant(build / "config.arm64_v8a.apk",
                         add={"lib/arm64-v8a/libdemo.so": b"\0" * LIB_BYTES},
                         drop=("classes.dex",))
     return base, split
@@ -29,54 +27,54 @@ def parts(tmp_path):
 
 # --------------------------------------------------------------------- is_xapk
 
-def test_is_xapk_vrai_sur_une_archive_qui_contient_des_apk(xapk_deux_parts):
-    assert xapk.is_xapk(xapk_deux_parts)
+def test_an_archive_containing_apks_is_a_xapk(two_part_xapk):
+    assert xapk.is_xapk(two_part_xapk)
 
 
-def test_is_xapk_faux_sur_un_apk(tmp_path):
-    """Un APK est lui-même un zip, mais il ne contient jamais de membre .apk. Le test
-    porte donc sur le contenu, jamais sur le suffixe."""
+def test_an_apk_is_not_a_xapk(tmp_path):
+    """An APK is a zip too, but never has an .apk member."""
     assert not xapk.is_xapk(apk_variant(tmp_path / "app.apk"))
 
 
-def test_is_xapk_juge_le_contenu_et_non_le_suffixe(tmp_path, parts):
+def test_is_xapk_judges_content_not_suffix(tmp_path, parts):
     base, split = parts
-    déguisé = build_xapk(tmp_path / "app.apk", {base.name: base, split.name: split})
-    assert xapk.is_xapk(déguisé)
+    disguised = build_xapk(tmp_path / "app.apk", {base.name: base, split.name: split})
+    assert xapk.is_xapk(disguised)
 
 
-def test_is_xapk_faux_sur_un_fichier_qui_n_est_pas_un_zip(tmp_path):
-    path = tmp_path / "coupe.xapk"
-    path.write_bytes(b"PK\x03\x04 coupe au milieu")
+def test_a_file_that_is_not_a_zip_is_not_a_xapk(tmp_path):
+    path = tmp_path / "truncated.xapk"
+    path.write_bytes(b"PK\x03\x04 cut halfway")
     assert not xapk.is_xapk(path)
 
 
 # --------------------------------------------------------------------- explode
 
-def test_explode_designe_le_base_par_le_manifeste(tmp_path, xapk_deux_parts):
-    """APKPure nomme le base d'après le paquet et ses splits `config.*` : chercher
-    `base.apk` ou le préfixe `split_config.` ne trouverait ni l'un ni l'autre."""
-    bundle = xapk.explode(xapk_deux_parts, tmp_path / "parts")
+def test_explode_finds_the_base_through_the_manifest(tmp_path, two_part_xapk):
+    """APKPure names the base after the package and its splits `config.*`: neither `base.apk`
+    nor the `split_config.` prefix would match.
+    """
+    bundle = xapk.explode(two_part_xapk, tmp_path / "parts")
 
     assert bundle.base.name == f"{HANDLE_APK}.apk"
     assert [p.name for p in bundle.splits] == ["config.arm64_v8a.apk"]
     assert bundle.parts[0] == bundle.base
 
 
-def test_explode_n_extrait_que_les_apk(tmp_path, xapk_deux_parts):
-    """Un XAPK peut embarquer des Android/obb/* de plusieurs gigaoctets qui ne portent
-    aucun fait cherché ici."""
+def test_explode_extracts_only_apks(tmp_path, two_part_xapk):
+    """Android/obb/* can weigh gigabytes and holds no fact we need."""
     dest = tmp_path / "parts"
-    xapk.explode(xapk_deux_parts, dest)
+    xapk.explode(two_part_xapk, dest)
     assert sorted(p.name for p in dest.iterdir()) == [
         "config.arm64_v8a.apk", f"{HANDLE_APK}.apk"]
 
 
-def test_explode_ignore_les_chemins_de_membre(tmp_path, parts):
-    """Les membres sont extraits sous leur nom de base : un chemin remontant hors du
-    répertoire cible n'a aucun effet, sans avoir à s'en défendre."""
+def test_explode_ignores_member_paths(tmp_path, parts):
+    """Members are extracted under their bare name, so a path climbing out of the target
+    directory has no effect.
+    """
     base, split = parts
-    archive = tmp_path / "malveillant.xapk"
+    archive = tmp_path / "hostile.xapk"
     with zipfile.ZipFile(archive, "w") as out:
         out.write(base, f"../../{base.name}")
         out.write(split, f"Android/obb/{HANDLE_APK}/{split.name}")
@@ -88,86 +86,82 @@ def test_explode_ignore_les_chemins_de_membre(tmp_path, parts):
     assert not (tmp_path / base.name).exists()
 
 
-def test_explode_poids_est_la_somme_des_parts_et_non_du_xapk(tmp_path, xapk_deux_parts):
-    """`icon.png`, le manifeste et les en-têtes du zip sont l'emballage d'APKPure, pas
-    l'application : les compter ferait dépendre le poids publié du conditionnement du
-    miroir."""
-    bundle = xapk.explode(xapk_deux_parts, tmp_path / "parts")
-    somme = sum(p.stat().st_size for p in bundle.parts)
+def test_explode_size_is_the_sum_of_parts_not_the_xapk(tmp_path, two_part_xapk):
+    """Icon, manifest and zip headers are the mirror's packaging, not the app."""
+    bundle = xapk.explode(two_part_xapk, tmp_path / "parts")
+    parts_total = sum(p.stat().st_size for p in bundle.parts)
 
-    assert bundle.parts_bytes == somme
-    assert bundle.parts_bytes < xapk_deux_parts.stat().st_size
+    assert bundle.parts_bytes == parts_total
+    assert bundle.parts_bytes < two_part_xapk.stat().st_size
 
 
-def test_explode_lit_le_manifeste(tmp_path, xapk_deux_parts):
-    bundle = xapk.explode(xapk_deux_parts, tmp_path / "parts")
+def test_explode_reads_the_manifest(tmp_path, two_part_xapk):
+    bundle = xapk.explode(two_part_xapk, tmp_path / "parts")
     assert bundle.manifest["package_name"] == HANDLE_APK
     assert bundle.manifest["split_configs"] == ["config.arm64_v8a"]
 
 
-# ------------------------------------------------- désignation du base sans manifeste
+# -------------------------------------------- finding the base without a manifest
 
-def test_sans_manifeste_le_membre_sans_prefixe_de_split_est_le_base(tmp_path, parts):
+def test_without_manifest_the_member_without_split_prefix_is_the_base(tmp_path, parts):
     base, split = parts
     archive = build_xapk(tmp_path / "app.xapk", {base.name: base, split.name: split})
     assert xapk.explode(archive, tmp_path / "parts").base.name == base.name
 
 
-def test_sans_manifeste_ni_nom_parlant_le_plus_gros_est_le_base(tmp_path, parts):
-    """Le base porte tout le dex de l'application — 145 Mo contre 17 Mo pour le split
-    natif de Carrefour. L'écart n'est jamais serré."""
+def test_without_manifest_or_telling_name_the_largest_is_the_base(tmp_path, parts):
+    """The base carries the app's dex, so it is by far the largest."""
     base, split = parts
-    archive = build_xapk(tmp_path / "app.xapk", {"un.apk": base, "deux.apk": split})
+    archive = build_xapk(tmp_path / "app.xapk", {"one.apk": base, "two.apk": split})
     bundle = xapk.explode(archive, tmp_path / "parts")
-    assert bundle.base.name == "un.apk"
+    assert bundle.base.name == "one.apk"
     assert bundle.base.stat().st_size > bundle.splits[0].stat().st_size
 
 
-def test_manifeste_illisible_ne_fait_pas_echouer(tmp_path, parts):
+def test_an_unreadable_manifest_is_not_fatal(tmp_path, parts):
     base, split = parts
     archive = build_xapk(tmp_path / "app.xapk", {base.name: base, split.name: split},
-                         extra={"manifest.json": b"{ pas du json"})
+                         extra={"manifest.json": b"{ not json"})
     bundle = xapk.explode(archive, tmp_path / "parts")
     assert bundle.manifest is None
     assert bundle.base.name == base.name
 
 
-def test_manifeste_qui_designe_un_membre_absent_retombe_sur_l_heuristique(tmp_path, parts):
+def test_a_manifest_naming_a_missing_member_falls_back_to_the_heuristic(tmp_path, parts):
     base, split = parts
-    manifeste = xapk_manifest("disparu.apk", split.name)
+    manifest = xapk_manifest("gone.apk", split.name)
     archive = build_xapk(tmp_path / "app.xapk", {base.name: base, split.name: split},
-                         manifeste)
+                         manifest)
     assert xapk.explode(archive, tmp_path / "parts").base.name == base.name
 
 
-def test_manifeste_avec_un_chemin_de_base(tmp_path, parts):
+def test_a_manifest_may_give_the_base_as_a_path(tmp_path, parts):
     base, split = parts
-    manifeste = {"split_apks": [{"file": f"apks/{base.name}", "id": "base"}]}
+    manifest = {"split_apks": [{"file": f"apks/{base.name}", "id": "base"}]}
     archive = build_xapk(tmp_path / "app.xapk", {base.name: base, split.name: split},
-                         manifeste)
+                         manifest)
     assert xapk.explode(archive, tmp_path / "parts").base.name == base.name
 
 
-# ---------------------------------------------------------------------- refus
+# ------------------------------------------------------------------- refusals
 
-def test_archive_sans_apk_est_refusee(tmp_path):
-    archive = tmp_path / "vide.xapk"
+def test_an_archive_without_apk_is_refused(tmp_path):
+    archive = tmp_path / "empty.xapk"
     with zipfile.ZipFile(archive, "w") as out:
         out.writestr("manifest.json", json.dumps({"package_name": HANDLE_APK}))
-    with pytest.raises(xapk.XapkError, match="aucun APK"):
+    with pytest.raises(xapk.XapkError, match="no APK"):
         xapk.explode(archive, tmp_path / "parts")
 
 
-def test_deux_membres_de_meme_nom_de_base_sont_refuses(tmp_path, parts):
-    """Aplatir les chemins rendrait le second silencieusement invisible, et son poids
-    comme ses classes manqueraient à la fusion."""
+def test_two_members_with_the_same_file_name_are_refused(tmp_path, parts):
+    """Flattening paths would hide the second one, and its size and classes with it."""
     base, split = parts
     archive = tmp_path / "collision.xapk"
     with zipfile.ZipFile(archive, "w") as out:
         out.write(base, split.name)
         out.write(split, f"Android/obb/{split.name}")
 
-    with pytest.raises(xapk.XapkError, match="deux membres"):
+    with pytest.raises(xapk.XapkError, match="two members"):
         xapk.explode(archive, tmp_path / "parts")
 
 

@@ -1,4 +1,4 @@
-"""Rapport de run. Aucune panne silencieuse : chaque app a un statut."""
+"""Run report. No silent failure: every app gets a status."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ def new(command: str, args: dict) -> dict:
 
 
 def add_app(report: dict, slug: str, handle: str, status: str, **extra) -> None:
-    """status : ok | no_revision | no_snapshot | error."""
+    """Record one app's outcome; `status` is a short code such as `ok`, `no_snapshot` or `error`."""
     report["apps"].append({"slug": slug, "handle": handle, "status": status, **extra})
 
 
@@ -34,13 +34,11 @@ def finish(report: dict, totals: dict, runs_dir: Path, write: bool) -> Path | No
     runs_dir.mkdir(parents=True, exist_ok=True)
     stamp = report["started_at"].replace(":", "").replace("-", "")
     path = runs_dir / f"{stamp}.json"
-    # Deux runs partis dans la même seconde — un `run --app-list` qui ne trouve rien à
-    # faire dure moins d'une seconde — ne doivent pas se recouvrir : un rapport écrasé
-    # est exactement la panne silencieuse que le projet s'interdit.
-    n = 1
+    # Two runs can start within the same second; an overwritten report is a silent failure.
+    suffix = 1
     while path.exists():
-        path = runs_dir / f"{stamp}-{n}.json"
-        n += 1
+        path = runs_dir / f"{stamp}-{suffix}.json"
+        suffix += 1
     path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", "utf-8")
     return path
 
@@ -48,6 +46,6 @@ def finish(report: dict, totals: dict, runs_dir: Path, write: bool) -> Path | No
 def summary(totals: dict) -> str:
     return (f"{totals['apps']} app(s) | "
             f"{totals['snapshots']} snapshot(s) | "
-            f"{totals['written']} écrit(s) | "
-            f"{totals['skipped']} ignoré(s) | "
-            f"{totals['errors']} erreur(s)")
+            f"{totals['written']} written | "
+            f"{totals['skipped']} skipped | "
+            f"{totals['errors']} error(s)")

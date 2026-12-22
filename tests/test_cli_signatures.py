@@ -1,4 +1,4 @@
-"""`signatures fetch` : figer le catalogue dans le dépôt, sans réseau dans les tests."""
+"""`signatures fetch` stores the catalog. No network in the tests."""
 
 import json
 
@@ -6,9 +6,9 @@ import pytest
 
 from apklab import cli, exodusweb, signatures
 
-CATALOGUE = {"trackers": {
+CATALOG = {"trackers": {
     "1": {"id": 1, "name": "Teemo", "code_signature": "com.databerries."},
-    "2": {"id": 2, "name": "Réseau seul", "code_signature": ""},
+    "2": {"id": 2, "name": "Network only", "code_signature": ""},
 }}
 
 
@@ -18,12 +18,12 @@ class FakeClient:
 
     def get(self, url):
         self.urls.append(url)
-        return json.dumps(CATALOGUE)
+        return json.dumps(CATALOG)
 
 
 class BrokenClient(FakeClient):
     def get(self, url):
-        raise exodusweb.HttpError("HTTP 429 sur " + url)
+        raise exodusweb.HttpError("HTTP 429 on " + url)
 
 
 @pytest.fixture
@@ -34,15 +34,14 @@ def lab(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_dry_run_annonce_sans_ecrire(lab, capsys):
+def test_a_dry_run_reports_without_writing(lab, capsys):
     assert cli.main(["signatures", "fetch"]) == 0
-    assert "1 pisteur(s) avec signature de code" in capsys.readouterr().out
+    assert "1 tracker(s) with a code signature" in capsys.readouterr().out
     assert not (lab / "signatures" / "trackers.json").exists()
 
 
-def test_write_fige_la_liste_et_sa_version(lab, capsys):
-    """Un nombre de pisteurs ne veut rien dire sans le catalogue qui l'a produit : les
-    deux sont écrits dans le même fichier."""
+def test_write_stores_the_list_with_its_version(lab, capsys):
+    """A tracker count means nothing without the catalog that produced it."""
     assert cli.main(["signatures", "fetch", "--write"]) == 0
     doc = json.loads((lab / "signatures" / "trackers.json").read_text("utf-8"))
 
@@ -54,12 +53,12 @@ def test_write_fige_la_liste_et_sa_version(lab, capsys):
     assert version == doc["catalog_version"]
 
 
-def test_erreur_reseau_ne_laisse_pas_de_catalogue_partiel(lab, monkeypatch, capsys):
+def test_a_network_error_leaves_no_partial_catalog(lab, monkeypatch, capsys):
     monkeypatch.setattr(exodusweb, "Client", BrokenClient)
     assert cli.main(["signatures", "fetch", "--write"]) == 1
     assert not (lab / "signatures" / "trackers.json").exists()
 
 
-def test_url_interrogee(lab, capsys):
+def test_requested_url(lab, capsys):
     cli.main(["signatures", "fetch"])
     assert signatures.CATALOG_URL.endswith("/api/trackers")

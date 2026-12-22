@@ -2,13 +2,9 @@
 
 ## Language
 
-English for everything in the code: identifiers, comments, docstrings, test names.
-
-Existing modules are in French. Don't translate them wholesale — convert a docstring or
-a comment when you're already editing that code, leave the rest alone. Mixed is the
-transitional state; new code is never French.
-
-User-facing strings (CLI output, error messages) stay French: the operator is French.
+Everything is in English: identifiers, comments, docstrings, test names, CLI output, help
+texts and error messages. The only French allowed is input we parse, such as Exodus pages
+and the test fixtures that imitate them.
 
 ## Comments
 

@@ -1,30 +1,18 @@
-"""Les hôtes du binaire triés, et les endpoints tiers du corpus.
+"""Classifies the hosts found in binaries, and lists the corpus's third-party endpoints.
 
-`evidence.hosts` reconnaît tout ce qui *ressemble* à un hôte ; ce module dit ce qu'un
-hôte *est*. La distinction n'est pas cosmétique : sur les 730 hôtes distincts des onze
-premières applications, une centaine ne sont ni des endpoints ni même des domaines —
-`schemas.android.com` est un espace de noms XML, `filled.info` est l'icône
-`Icons.Filled.Info` mise en minuscules, `user.id` est une clé JSON, `10.0.2.2` est le
-loopback de l'émulateur. Publier « cette application contacte 239 domaines » sur cette
-base serait faux, et faux dans le sens qui décrédibilise le plus un dataset opposable.
+`evidence.hosts` finds what *looks like* a host; this module says what it *is*. Nothing is
+dropped: every host comes out with its class, so each verdict can be challenged.
 
-Rien n'est supprimé : chaque hôte reste dans les preuves et ressort ici avec sa classe.
-Un tri qui jette perd la trace de ce qu'il a jeté, et personne ne peut plus contester
-son verdict — c'est l'inverse du but.
-
-Cinq classes :
-
-- `endpoint`   — un hôte que l'application peut contacter. Le seul fait publiable.
-- `doc`        — domaine réel, jamais contacté : espace de noms XML, doc, tracker
-                 d'issues, portail de console. `schemas.android.com`, `www.w3.org`.
-- `placeholder`— gabarit d'exemple ou de test laissé dans le binaire. `example.com`.
-- `code`       — du code pris pour un hôte : clé JSON, propriété système, nom de
-                 classe. Reconnaissable au TLD faible (`user.id`) ou listé à la main.
-- `invalid`    — ne peut pas être un hôte : un seul label, TLD inconnu, IP, suffixe
-                 public nu (`co.uk`), condensat.
-
-Le module est pur : il reçoit les hôtes déjà extraits par `evidence` et une table de
-classement chargée d'un fichier de données. Aucun APK, aucun réseau.
+- `endpoint`    a host the app can contact. The only publishable fact.
+- `doc`         a real domain that is never contacted: XML namespace, documentation,
+                issue tracker, vendor console. `schemas.android.com`, `www.w3.org`.
+- `placeholder` an example or test template left in the binary. `example.com`.
+- `code`        code mistaken for a host: JSON key, system property, class name. Spotted
+                by its weak TLD (`user.id`) or listed by hand.
+- `invalid`     cannot be a host: single label, unknown TLD, IP address, bare public
+                suffix (`co.uk`), digest.
+- `infra`       a real host where no third party receives data: time servers, WebView
+                virtual hosts.
 """
 
 from __future__ import annotations
@@ -37,44 +25,33 @@ from .evidence import TLDS
 
 CLASSES = ("endpoint", "doc", "placeholder", "code", "invalid", "infra")
 
-# TLD sous lesquels un identifiant de code est indistinguable d'un domaine. `user.id`,
-# `session.id`, `view.id`, `dispatchers.io` — mesurés dans les preuves — ont la même
-# forme que `screeb.app` ou `batch.io`, qui sont de vrais endpoints. La structure ne
-# tranche pas ; seule une liste tenue à la main le fait. Le défaut est donc `code`, et
-# un vrai endpoint sous TLD faible se déclare dans `host-classes.txt`. Un faux négatif
-# visible dans la classe `code` vaut mieux qu'un faux endpoint publié.
+# TLDs under which a code identifier looks just like a domain: `user.id` is code,
+# `screeb.app` a real endpoint. The default is `code`, and real endpoints are declared in
+# `host-classes.txt`: a visible false negative beats publishing a false endpoint.
 WEAK_TLDS = frozenset(("id", "info", "app", "dev", "io", "cloud", "site", "me", "co",
                        "tv", "to", "st", "sh", "gg", "ly", "am", "fm", "cc", "ai",
                        "xyz", "online", "biz", "asia"))
 
-# Suffixes publics à deux labels rencontrés dans le corpus. `www.blablacar.co.uk` est
-# un hôte, `co.uk` nu n'en est pas un : c'est le suffixe seul, sans marque devant.
+# Two-label public suffixes: `www.blablacar.co.uk` is a host, bare `co.uk` is not.
 PUBLIC_SUFFIXES = frozenset(("co.uk", "co.th", "co.nz", "co.za", "co.jp", "co.kr",
                              "co.in", "co.il", "com.br", "com.tr", "com.ua", "com.vn",
                              "com.au", "com.mx", "com.cn", "com.hk", "com.tw",
                              "net.in", "org.uk", "gouv.fr", "com.ar"))
 
-# Un label d'exemple. Le test porte sur le label entier et non sur la sous-chaîne :
-# `facetec` contient `test`, et `api.facetec.com` est un endpoint réel.
+# Compared with whole labels, never substrings: a real brand may contain `test`.
 _PLACEHOLDER_LABELS = frozenset(("example", "dummy", "fake", "whatever", "toto",
                                  "placeholder", "mock", "test", "testing", "localhost",
                                  "faux", "sample", "yourdomain", "mydomain", "domain"))
 
-# Un condensat ou un identifiant OAuth pris pour un hôte : `73b4a5a4…531`,
-# `123456789012-abcdefgh….apps.googleusercontent.com`.
+# A digest or an OAuth client id mistaken for a host.
 _OPAQUE = re.compile(r"^[0-9a-f]{16,}$|^[0-9a-f-]{32,}$|^\d{6,}-[a-z0-9]{16,}$")
 
 
 def load_classes(path: Path) -> dict[str, str]:
-    """La table de classement, `<classe> <hôte>` par ligne, `#` en commentaire.
+    """The host table: `<class> <host>` per line, `#` starts a comment.
 
-    Un hôte préfixé d'un point couvre ses sous-domaines : `doc .w3.org` classe
-    `www.w3.org` et `purl.w3.org` d'un coup.
-
-    Fichier de données et non constante du code, pour la raison qui vaut déjà pour
-    `allowlist.txt` : cette table démarre incomplète, se cure à chaque passe, et la
-    mettre dans le code ferait passer chaque curation par une revue de code qui n'a
-    rien à revoir.
+    A leading dot covers subdomains: `doc .w3.org` classifies `www.w3.org`. Lines that do
+    not parse are skipped.
     """
     table: dict[str, str] = {}
     if not path.exists():
@@ -91,12 +68,7 @@ def load_classes(path: Path) -> dict[str, str]:
 
 
 def override_for(host: str, table: dict[str, str]) -> str | None:
-    """La classe déclarée à la main pour cet hôte, la plus spécifique d'abord.
-
-    L'hôte exact gagne sur le suffixe : `endpoint console.example.com` reste un
-    endpoint même sous un `doc .example.com`. Sans cette priorité, une exception ne
-    serait pas exprimable et la table entière deviendrait tout-ou-rien.
-    """
+    """The class declared by hand for this host; an exact host beats a suffix."""
     if host in table:
         return table[host]
     labels = host.split(".")
@@ -108,12 +80,9 @@ def override_for(host: str, table: dict[str, str]) -> str | None:
 
 
 def classify(host: str, table: dict[str, str] | None = None) -> str:
-    """La classe d'un hôte. Structure d'abord, table ensuite, TLD faible en dernier.
+    """The class of a host: structure first, then the table, then the weak TLD.
 
-    L'ordre compte. Les règles structurelles passent avant la table parce qu'aucune
-    curation ne doit pouvoir déclarer endpoint ce qui n'est pas un hôte — c'est la
-    seule barrière que le fichier de données ne peut pas ouvrir par erreur. La table
-    passe avant le TLD faible pour que `endpoint adj.st` soit déclarable.
+    Structure comes first so that no table entry can turn a non-host into an endpoint.
     """
     host = host.strip().lower().strip(".")
     labels = host.split(".")
@@ -140,24 +109,12 @@ def classify(host: str, table: dict[str, str] | None = None) -> str:
 
 
 def owners(host: str, packages: Iterable[str]) -> list[str]:
-    """Les packages du binaire qui portent la marque de cet hôte. Corrélation, pas preuve.
+    """The binary's packages that bear this host's brand. A correlation, not proof.
 
-    L'inverse de `candidates.endpoints_for`, et la même convention : un SDK nomme ses
-    classes d'après son domaine, à l'envers. `sdk.iad-01.braze.com` a pour marque
-    `braze`, qu'on retrouve dans `com.braze.push`.
-
-    La marque est le label qui précède le TLD, jamais un label plus à gauche : sur
-    `checkoutshopper-live.adyen.com`, chercher `checkoutshopper-live` ne rendrait rien
-    et chercher tous les labels rattacherait `sdk.iad-01.braze.com` à tout package
-    contenant `sdk`. Un label de moins de trois caractères ne corrèle rien — la leçon
-    est déjà payée dans `candidates`, où le package `b` héritait de `b.applovin.com`.
-
-    **La marque doit ouvrir le package, pas y apparaître n'importe où.** Mesuré à la
-    première passe : `play.google.com` se voyait attribuer
-    `co.reachfive.identity.sdk.google`, un module d'intégration qui *nomme* Google au
-    cinquième label sans lui appartenir. Un SDK commence par sa marque, éventuellement
-    derrière un TLD inversé — `com.braze.push`, `com.adjust.sdk`, `adj` — d'où les deux
-    premiers labels seulement.
+    The brand is the label before the TLD: `braze` for `sdk.iad-01.braze.com`. It must be
+    one of the package's first two labels, because an integration module such as
+    `co.reachfive.identity.sdk.google` names Google without belonging to it. Brands under
+    three characters match nothing.
     """
     labels = host.split(".")
     if len(labels) < 2:
@@ -169,18 +126,11 @@ def owners(host: str, packages: Iterable[str]) -> list[str]:
 
 
 def collect(evidences: Iterable[dict], table: dict[str, str] | None = None) -> list[dict]:
-    """Les preuves du corpus -> un hôte par entrée, les plus répandus d'abord.
+    """Corpus evidence -> one entry per host, most widespread first.
 
-    La prévalence est le fait qui intéresse une étude : « douze applications parlent à
-    `adjust.com` » est opposable, « BlaBlaCar parle à `adjust.com` » l'est déjà moins.
-    Elle se compte par application et non par preuve, `evidence.load_all` ne rendant
-    qu'une version par application.
-
-    `first_party` n'est posé que sur une correspondance de label avec le handle, jamais
-    déduite d'une ressemblance. Comuto publie `com.comuto` et contacte
-    `www.blablacar.fr` : la marque diffère du paquet, et deviner la parenté marquerait
-    un jour premier parti l'endpoint d'un tiers homonyme. Un endpoint tiers non marqué
-    reste donc à lire, ce qui est le comportement voulu.
+    `first_party` is set only when the host's brand is a label of the handle, never
+    guessed: `www.blablacar.fr` stays unmarked for `com.comuto`, because guessing would
+    one day mark a third party's endpoint as the app's own.
     """
     table = table or {}
     seen: dict[str, dict] = {}
@@ -208,10 +158,8 @@ def collect(evidences: Iterable[dict], table: dict[str, str] | None = None) -> l
     for found in seen.values():
         found["apps"].sort()
         found["app_count"] = len(found["apps"])
-        # Le compte porte sur tous les packages corrélés, la liste s'arrête à cinq.
-        # Rendre `len(owner_packages)` ferait lire « cinq packages » là où il y en a
-        # trente, et une marque partagée par trente packages n'est attribuable à aucun
-        # — c'est justement ce que le compte doit dire.
+        # The count covers every matching package, the list only five: a brand shared by
+        # thirty packages cannot be attributed to any one of them.
         owner_packages = sorted(found.pop("_owners"))
         found["owner_package_count"] = len(owner_packages)
         found["owner_packages"] = owner_packages[:5]
@@ -220,19 +168,12 @@ def collect(evidences: Iterable[dict], table: dict[str, str] | None = None) -> l
 
 
 def third_party(hosts: Iterable[dict]) -> list[dict]:
-    """Les seuls endpoints publiables : classés `endpoint` et non premier parti.
-
-    La classe `infra` en est exclue par construction, comme `doc` ou `code`. Un serveur
-    de temps ou un hôte virtuel de WebView est un vrai nom de domaine, que les règles
-    structurelles classent donc `endpoint` — mais personne n'y reçoit de donnée.
-    `pool.ntp.org` apparaissait 40 fois sur le corpus et aurait fait lire « cette
-    application parle à huit serveurs tiers » là où le fait est « elle lit l'heure ».
-    """
+    """The only publishable endpoints: classed `endpoint` and not first-party."""
     return [h for h in hosts if h["class"] == "endpoint" and not h["first_party"]]
 
 
 def counts(hosts: Iterable[dict]) -> dict[str, int]:
-    """Le bilan par classe, pour que le tri se juge sur des nombres et pas à l'œil."""
+    """Number of hosts per class, including classes with none."""
     tally = {name: 0 for name in CLASSES}
     for host in hosts:
         tally[host["class"]] = tally.get(host["class"], 0) + 1

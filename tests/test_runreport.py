@@ -1,4 +1,4 @@
-"""Le rapport de run : aucune panne silencieuse, y compris la sienne."""
+"""The run report: no silent failure, its own included."""
 
 import json
 
@@ -7,20 +7,20 @@ from apklab import runreport
 TOTALS = {"apps": 1, "snapshots": 0, "written": 0, "skipped": 0, "errors": 0}
 
 
-def test_dry_run_n_ecrit_pas_de_rapport(tmp_path):
+def test_a_dry_run_writes_no_report(tmp_path):
     runs = tmp_path / "runs"
     assert runreport.finish(runreport.new("run", {}), TOTALS, runs, False) is None
     assert not runs.exists()
 
 
-def test_deux_runs_dans_la_meme_seconde_ne_se_recouvrent_pas(tmp_path):
-    """Le nom du fichier est horodaté à la seconde. Un `run` qui ne trouve rien à faire
-    dure moins que ça, et un rapport écrasé effacerait le statut d'applications déjà
-    traitées — la panne silencieuse que le projet s'interdit."""
-    premier = runreport.new("run", {"app": "carrefour"})
-    second = dict(premier, args={"app": "fnac"}, started_at=premier["started_at"])
+def test_two_runs_in_the_same_second_do_not_overwrite_each_other(tmp_path):
+    """File names are stamped to the second; overwriting a report would erase the status of
+    apps already processed.
+    """
+    first = runreport.new("run", {"app": "carrefour"})
+    second = dict(first, args={"app": "fnac"}, started_at=first["started_at"])
 
-    a = runreport.finish(premier, TOTALS, tmp_path, True)
+    a = runreport.finish(first, TOTALS, tmp_path, True)
     b = runreport.finish(second, TOTALS, tmp_path, True)
 
     assert a != b
@@ -29,7 +29,7 @@ def test_deux_runs_dans_la_meme_seconde_ne_se_recouvrent_pas(tmp_path):
     assert json.loads(b.read_text("utf-8"))["args"]["app"] == "fnac"
 
 
-def test_le_rapport_porte_un_statut_par_application(tmp_path):
+def test_the_report_has_one_status_per_app(tmp_path):
     report = runreport.new("run", {})
     runreport.add_app(report, "carrefour", "com.carrefour.fid.android", "ok", version="1")
     runreport.add_app(report, "fnac", "com.fnac.android", "not_listed")

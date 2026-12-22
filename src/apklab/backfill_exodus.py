@@ -1,8 +1,4 @@
-"""Reconstruction de snapshots exodus-web depuis les rapports publiés. Pur.
-
-Entre du HTML déjà téléchargé, sort des snapshots. Aucune requête ici : le réseau est
-dans exodusweb, comme le git est dans gitlog et non dans backfill_git.
-"""
+"""Rebuild exodus-web snapshots from published report pages. Pure: exodusweb does the network."""
 
 from __future__ import annotations
 
@@ -20,25 +16,19 @@ MONTHS_FR = {
     "décembre": 12,
 }
 
-# Étiquette de source du binaire chez Exodus -> valeur d'acquisition du schéma. Une
-# étiquette inconnue donne null plutôt qu'une valeur inventée : le schéma n'accepte que
-# trois valeurs et un poids venu d'une source non identifiée n'est comparable à rien.
+# Exodus store label -> schema acquisition value. An unknown label gives null, never a guess.
 ACQUISITION_BY_STORE = {
     "google play": "google-play",
     "google": "google-play",
     "apkpure": "apkpure",
 }
 
-# La liste : <a href="/fr/reports/775051/" class="stretched-link report-link">. La classe
-# report-link est explicite et stable, contrairement au .link.black qui a rendu le
-# scraper du site fragile.
+# List page: <a href="/fr/reports/775051/" class="stretched-link report-link">.
 _ANCHOR = re.compile(r'href="/fr/reports/(\d+)/"[^>]*\bclass="[^"]*\breport-link\b')
 _VERSION_LINE = re.compile(r'<div class="small"><b>\s*Version\s+(.*?)\s*</b>\s*</div>')
 _NEXT_PAGE = re.compile(r'href="\?page=(\d+)"\s*>\s*Suivant\s*<')
 
-# Le détail : le modal « détails techniques » porte <li><b>Label&nbsp;:</b> <samp>valeur
-# </samp></li>. C'est la seule partie de la page qui donne le handle, le code de version
-# et la somme de contrôle de l'APK sans dépendre d'une tournure de phrase.
+# Report page, technical details dialog: <li><b>Label&nbsp;:</b> <samp>value</samp></li>.
 _MODAL_ROW = re.compile(r"<li><b>(.*?)(?:&nbsp;)?\s*:</b>\s*<samp>(.*?)</samp></li>")
 _CREATED = re.compile(r"Rapport créé le\s+(\d{1,2}\s+\S+\s+\d{4}\s+\d{2}:\d{2})")
 _UPDATED = re.compile(r"mis à jour le\s+(\d{1,2}\s+\S+\s+\d{4}\s+\d{2}:\d{2})")
@@ -49,12 +39,12 @@ _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
 class ParseError(Exception):
-    """Le HTML ne porte pas ce qu'un rapport doit porter."""
+    """The HTML lacks something every report must have."""
 
 
 @dataclass
 class ReportRef:
-    """Une ligne de la liste des rapports : ce qu'on sait avant d'ouvrir le détail."""
+    """One row of the report list: what is known before opening the report."""
     report_id: int
     version_name: str | None
     store: str | None
@@ -82,12 +72,10 @@ class Issue:
 
 
 def parse_french_datetime(text: str) -> str | None:
-    """« 31 août 2026 07:31 » -> « 2026-08-31T07:31:00+00:00 ».
+    """`31 août 2026 07:31` -> `2026-08-31T07:31:00+00:00`, or None if unreadable.
 
-    L'heure affichée est prise pour de l'UTC. C'est exactement l'hypothèse que fait déjà
-    update-exodus.py côté site, et c'est elle qui compte : les report_date issus de git
-    et ceux issus du web doivent être comparables entre eux. Un décalage éventuel d'une
-    ou deux heures est sans effet sur des fenêtres d'incertitude qui font des semaines.
+    The displayed time is assumed to be UTC, as the site's own scraper does, so that dates
+    from both sources stay comparable.
     """
     match = re.match(r"(\d{1,2})\s+(\S+)\s+(\d{4})\s+(\d{2}):(\d{2})", text.strip())
     if not match:
@@ -101,12 +89,10 @@ def parse_french_datetime(text: str) -> str | None:
 
 
 def parse_list(html: str) -> tuple[list[ReportRef], int | None]:
-    """Une page de /fr/reports/search/<handle>/ -> ses rapports et la page suivante.
+    """A search result page -> its reports and the next page number.
 
-    Le découpage se fait par ancre : le bloc d'un rapport va de son lien au lien
-    suivant. Une regex unique reliant le lien à sa ligne de version sauterait dans le
-    bloc d'après dès qu'un rapport n'affiche pas de version, et attribuerait à un
-    rapport la version d'un autre.
+    Each report's block runs from its link to the next one. A single regex could skip a
+    report without a version and give it the next report's.
     """
     refs: list[ReportRef] = []
     anchors = list(_ANCHOR.finditer(html))
@@ -124,11 +110,9 @@ def parse_list(html: str) -> tuple[list[ReportRef], int | None]:
 
 
 def _split_version(text: str) -> tuple[str | None, str | None]:
-    """« 577.0.0.50.72 - google » -> (« 577.0.0.50.72 », « google »).
+    """`577.0.0.50.72 - google` -> `("577.0.0.50.72", "google")`.
 
-    Le suffixe est le magasin d'où Exodus a tiré le binaire. Il n'est découpé que s'il
-    ne contient pas d'espace : sans cette garde, une version du type « 2.1 - beta 3 »
-    perdrait sa fin.
+    A suffix containing a space is not a store: "2.1 - beta 3" must stay whole.
     """
     head, sep, tail = text.rpartition(" - ")
     if sep and head and " " not in tail:
@@ -137,19 +121,11 @@ def _split_version(text: str) -> tuple[str | None, str | None]:
 
 
 def dedupe_by_version(refs: list[ReportRef]) -> tuple[list[ReportRef], list[Issue]]:
-    """Un rapport par version distincte, le plus ancien de sa version.
+    """Keep the oldest report of each version.
 
-    Exodus re-scanne souvent une même version — 576.0.0.42.73 apparaît quatre fois sur
-    la première page de Facebook. Sans ce filtre on multiplie par trois ou quatre le
-    nombre de requêtes de détail pour zéro information nouvelle.
-
-    Le plus ancien est retenu parce que c'est lui qui date le mieux l'apparition de la
-    version : un re-scan de 2024 sur une version de 2019 placerait le point six ans trop
-    tard dans la série. Les ids Exodus sont croissants dans le temps, le plus petit id
-    est donc le premier scan.
-
-    Un rapport sans version lisible n'est pas dédoublonnable et passe tel quel : c'est un
-    point de mesure réel, la dédup du store le rattrapera si son empreinte est déjà vue.
+    Exodus often rescans a version, and the first scan dates its appearance best. Report
+    ids grow over time, so the lowest id is the first scan. Reports without a readable
+    version cannot be compared and are all kept.
     """
     kept: dict[str, ReportRef] = {}
     unversioned: list[ReportRef] = []
@@ -167,20 +143,18 @@ def dedupe_by_version(refs: list[ReportRef]) -> tuple[list[ReportRef], list[Issu
                           else (seen, ref))
         kept[ref.version_name] = older
         issues.append(Issue(str(dropped.report_id), "duplicate_version",
-                            f"version {dropped.version_name} déjà couverte par le "
-                            f"rapport {older.report_id}"))
+                            f"version {dropped.version_name} already covered by "
+                            f"report {older.report_id}"))
 
     ordered = sorted([*kept.values(), *unversioned], key=lambda r: r.report_id)
     return ordered, issues
 
 
 def parse_report(html: str, report_id: int) -> Report:
-    """Une page /fr/reports/<id>/ -> les faits qu'elle porte.
+    """A report page -> the facts it states.
 
-    Les permissions et les pisteurs sont lus dans leur section, délimitée par les ancres
-    #trackers et #permissions. Un balayage de toute la page ramènerait les liens de
-    pisteur du bandeau de navigation et les infobulles de niveau de protection des
-    icônes de permission.
+    Trackers and permissions are read only within their own sections: the navigation bar
+    also links to trackers, and other icons carry tooltips.
     """
     fields = {_clean(k): _clean(v) for k, v in _MODAL_ROW.findall(html)}
     created = _CREATED.search(html)
@@ -190,7 +164,7 @@ def parse_report(html: str, report_id: int) -> Report:
     trackers_at = html.find('id="trackers"')
     permissions_at = html.find('id="permissions"')
     if permissions_at < 0:
-        raise ParseError(f"rapport {report_id} : pas de section permissions")
+        raise ParseError(f"report {report_id}: no permissions section")
 
     tracker_ids = sorted({int(i) for i in
                           _TRACKER_ID.findall(html[max(trackers_at, 0):permissions_at])})
@@ -218,47 +192,41 @@ def _clean(text: str) -> str:
     return re.sub(r"\s+", " ", text.replace("&nbsp;", " ")).strip()
 
 
-def snapshot_for(entry: CorpusEntry,
-                 report: Report,
-                 tracker_names: dict[int, str],
-                 ref: ReportRef | None = None) -> tuple[Snapshot | None, Issue | None]:
-    """Un rapport -> un snapshot exodus-web, ou un rejet consigné.
-
-    Deux rejets. Un handle différent de celui du corpus : la page de recherche ne devrait
-    jamais renvoyer un autre paquet, mais c'est le même garde-fou qu'au backfill git, où
-    il a écarté 94 révisions. Une date de création illisible : sans elle le snapshot n'a
-    pas de place dans la série, et un point mal daté fabrique des fenêtres fausses.
-
-    catalog_version reste null. La page publie ses pisteurs, pas la version du catalogue
-    qui les a détectés, et pour un rapport de 2019 ce catalogue n'existe plus. Les deltas
-    de pisteurs de cette source sortiront donc catalog_unknown, comme ceux du backfill
-    git ; ses deltas de permissions, eux, sont exploitables.
-
-    Le nom d'application vient du corpus : le titre de la page peut renvoyer une
-    référence de ressource non résolue du type @7F1400C5, ou « Open in app ».
-    """
-    if report.handle and report.handle != entry.handle:
-        return None, Issue(str(report.report_id), "handle_mismatch",
-                           f"{report.handle!r} au lieu de {entry.handle!r}")
-    if not report.created_at:
-        return None, Issue(str(report.report_id), "missing_report_date",
-                           "date de création illisible")
-
-    version_name = report.version_name or (ref.version_name if ref else None)
+def _quality_flags(report: Report, ref: ReportRef | None,
+                   version_name: str | None) -> list[str]:
     flags: list[str] = []
     if not version_name:
         flags.append("missing_version_name")
     if not report.tracker_ids:
         flags.append("empty_trackers")
     if report.updated_at:
-        # Rapport re-scanné après coup : ses pisteurs viennent du catalogue du jour de la
-        # mise à jour, pas de celui de la création. L'écart de pisteurs avec le point
-        # précédent peut donc venir du catalogue seul.
+        # Trackers come from the catalogue on the rescan date, not the creation date, so a
+        # tracker change may be due to the catalogue alone.
         flags.append("report_updated")
     if ref and ref.version_name and report.version_name \
             and ref.version_name != report.version_name:
         flags.append("version_mismatch")
+    return flags
 
+
+def snapshot_for(entry: CorpusEntry,
+                 report: Report,
+                 tracker_names: dict[int, str],
+                 ref: ReportRef | None = None) -> tuple[Snapshot | None, Issue | None]:
+    """A report -> an exodus-web snapshot, or the recorded reason for rejecting it.
+
+    catalog_version stays null: the page does not say which catalogue detected its
+    trackers, so tracker deltas from this source are catalog_unknown. The app name comes
+    from the corpus because the page title can be an unresolved reference (@7F1400C5).
+    """
+    if report.handle and report.handle != entry.handle:
+        return None, Issue(str(report.report_id), "handle_mismatch",
+                           f"{report.handle!r} instead of {entry.handle!r}")
+    if not report.created_at:
+        return None, Issue(str(report.report_id), "missing_report_date",
+                           "unreadable creation date")
+
+    version_name = report.version_name or (ref.version_name if ref else None)
     store = report.store or (ref.store if ref else None)
 
     return Snapshot(
@@ -277,6 +245,6 @@ def snapshot_for(entry: CorpusEntry,
         report_updated_at=report.updated_at,
         permissions=report.permissions,
         trackers=name_trackers(report.tracker_ids, tracker_names),
-        quality_flags=flags,
+        quality_flags=_quality_flags(report, ref, version_name),
         provenance_ref=str(report.report_id),
     ), None

@@ -1,8 +1,7 @@
-"""Lecture des rapports Exodus. Les fixtures sont des pages réelles, non retouchées.
+"""Parsing Exodus reports.
 
-Une page réelle plutôt qu'un extrait fabriqué : ce module ne se casse pas sur une logique
-métier mais sur un changement de gabarit chez Exodus, et un HTML écrit à la main ne
-détecterait jamais ce changement-là.
+The fixtures are real, unedited pages: hand-written HTML would not reveal a template
+change at Exodus, which is what breaks this module.
 """
 
 from pathlib import Path
@@ -14,42 +13,37 @@ from apklab.corpus import CorpusEntry
 
 FIXTURES = Path(__file__).parent / "fixtures" / "exodus"
 FACEBOOK = CorpusEntry(slug="facebook", handle="com.facebook.katana", app_name="Facebook")
-NAMES = {65: "Facebook Ads", 66: "Facebook Analytics", 99: "Inconnu"}
+NAMES = {65: "Facebook Ads", 66: "Facebook Analytics", 99: "Unknown"}
 
 
 def fixture(name: str) -> str:
     return (FIXTURES / name).read_text("utf-8")
 
 
-# ------------------------------------------------------------------------- liste
+# ------------------------------------------------------------------------- list
 
-def test_liste_rend_les_25_rapports_et_la_page_suivante():
+def test_list_returns_the_25_reports_and_the_next_page():
     refs, next_page = bx.parse_list(fixture("search_facebook_p1.html"))
     assert len(refs) == 25
     assert next_page == 2
     assert refs[0] == bx.ReportRef(777787, "577.0.0.50.72", "google")
 
 
-def test_liste_vide_ne_rend_rien_et_pas_de_page_suivante():
-    """Un handle jamais scanné rend une page 200 sans aucun rapport. Ce n'est pas une
-    erreur : l'application sort du backfill, elle n'échoue pas."""
+def test_empty_list_returns_nothing_and_no_next_page():
+    """A handle Exodus never scanned gets a normal page with no report: not an error."""
     refs, next_page = bx.parse_list(fixture("search_unknown.html"))
     assert refs == []
     assert next_page is None
 
 
-def test_version_sans_magasin_reste_entiere():
-    """Le suffixe n'est découpé que s'il ne contient pas d'espace, sinon « 2.1 - beta 3 »
-    perdrait sa fin."""
+def test_version_without_a_store_stays_whole():
     html = ('<a href="/fr/reports/1/" class="stretched-link report-link"></a>'
             '<div class="small"><b>Version 2.1 - beta 3</b></div>')
     refs, _ = bx.parse_list(html)
     assert refs == [bx.ReportRef(1, "2.1 - beta 3", None)]
 
 
-def test_rapport_sans_ligne_de_version_ne_prend_pas_celle_du_suivant():
-    """Le découpage par ancre est là pour ça : une regex unique reliant le lien à la
-    ligne de version sauterait dans le bloc d'après."""
+def test_report_without_a_version_does_not_take_the_next_one():
     html = ('<a href="/fr/reports/1/" class="stretched-link report-link"></a>'
             '<a href="/fr/reports/2/" class="stretched-link report-link"></a>'
             '<div class="small"><b>Version 9.9 - google</b></div>')
@@ -58,11 +52,9 @@ def test_rapport_sans_ligne_de_version_ne_prend_pas_celle_du_suivant():
     assert refs[1].version_name == "9.9"
 
 
-# ------------------------------------------------------------------------- dédup
+# ------------------------------------------------------------------------- dedupe
 
-def test_dedup_garde_un_rapport_par_version():
-    """Exodus re-scanne la même version : 576.0.0.42.73 apparaît quatre fois sur la
-    première page de Facebook."""
+def test_dedupe_keeps_one_report_per_version():
     refs, _ = bx.parse_list(fixture("search_facebook_p1.html"))
     kept, issues = bx.dedupe_by_version(refs)
 
@@ -72,26 +64,24 @@ def test_dedup_garde_un_rapport_par_version():
     assert all(issue.reason == "duplicate_version" for issue in issues)
 
 
-def test_dedup_garde_le_plus_ancien_rapport_de_la_version():
-    """Le premier scan date l'apparition de la version ; un re-scan de 2024 sur une
-    version de 2019 placerait le point six ans trop tard."""
+def test_dedupe_keeps_the_oldest_report_of_a_version():
+    """The first scan is the one that dates the version's appearance."""
     refs = [bx.ReportRef(900, "1.0", "google"), bx.ReportRef(100, "1.0", "google")]
     kept, issues = bx.dedupe_by_version(refs)
     assert [ref.report_id for ref in kept] == [100]
     assert issues[0].ref == "900"
 
 
-def test_dedup_conserve_les_rapports_sans_version():
-    """Non dédoublonnables, mais ce sont des points de mesure réels."""
+def test_dedupe_keeps_reports_without_a_version():
     refs = [bx.ReportRef(1, None, None), bx.ReportRef(2, None, None)]
     kept, issues = bx.dedupe_by_version(refs)
     assert [ref.report_id for ref in kept] == [1, 2]
     assert issues == []
 
 
-# ------------------------------------------------------------------------ détail
+# ------------------------------------------------------------------------ report
 
-def test_detail_rend_les_faits_du_bloc_technique():
+def test_report_returns_the_technical_details():
     report = bx.parse_report(fixture("report_775051.html"), 775051)
     assert report.handle == "com.facebook.katana"
     assert report.version_name == "576.0.0.42.73"
@@ -103,10 +93,8 @@ def test_detail_rend_les_faits_du_bloc_technique():
     assert report.store == "google play"
 
 
-def test_detail_compte_ce_que_la_page_annonce():
-    """9 pisteurs et 92 permissions au badge. Les pisteurs sont lus dans leur section :
-    un balayage de toute la page en ramènerait dix, le dixième étant un lien du bandeau
-    de navigation."""
+def test_report_counts_match_the_page_badges():
+    """Scanning the whole page would find a tenth tracker, linked from the navigation bar."""
     report = bx.parse_report(fixture("report_775051.html"), 775051)
     assert len(report.tracker_ids) == 9
     assert len(report.permissions) == 92
@@ -114,23 +102,20 @@ def test_detail_compte_ce_que_la_page_annonce():
     assert "android.permission.ACCESS_ADSERVICES_AD_ID" in report.permissions
 
 
-def test_detail_garde_les_permissions_non_android():
-    """Une permission propre au constructeur est une permission comme une autre."""
+def test_report_keeps_non_android_permissions():
     report = bx.parse_report(fixture("report_775051.html"), 775051)
     assert "com.sonyericsson.home.permission.BROADCAST_BADGE" in report.permissions
 
 
-def test_detail_lit_la_date_de_re_scan():
-    """« Rapport créé le 28 octobre 2019 20:31 et mis à jour le 19 juillet 2024 01:00 » :
-    c'est la création qui date le point, la mise à jour qui qualifie ses pisteurs."""
+def test_report_reads_the_rescan_date():
     report = bx.parse_report(fixture("report_100000.html"), 100000)
     assert report.created_at == "2019-10-28T20:31:00+00:00"
     assert report.updated_at == "2024-07-19T01:00:00+00:00"
 
 
-def test_detail_sans_section_permissions_est_une_erreur():
+def test_report_without_a_permissions_section_is_an_error():
     with pytest.raises(bx.ParseError):
-        bx.parse_report("<html><body>rien</body></html>", 1)
+        bx.parse_report("<html><body>nothing</body></html>", 1)
 
 
 @pytest.mark.parametrize("text, expected", [
@@ -140,13 +125,13 @@ def test_detail_sans_section_permissions_est_une_erreur():
     ("hier", None),
     ("31 brumaire 2026 07:31", None),
 ])
-def test_date_francaise(text, expected):
+def test_french_dates(text, expected):
     assert bx.parse_french_datetime(text) == expected
 
 
 # ---------------------------------------------------------------------- snapshot
 
-def test_snapshot_porte_la_provenance_et_le_binaire_analyse():
+def test_snapshot_carries_its_provenance_and_the_analysed_binary():
     report = bx.parse_report(fixture("report_775051.html"), 775051)
     snap, issue = bx.snapshot_for(FACEBOOK, report, NAMES)
 
@@ -159,25 +144,23 @@ def test_snapshot_porte_la_provenance_et_le_binaire_analyse():
     assert snap.version_code == 474227001
 
 
-def test_snapshot_prend_son_nom_du_corpus():
-    """main-title rend « Open in app » sur cette page, et ailleurs des références de
-    ressource non résolues du type @7F1400C5."""
+def test_snapshot_takes_its_app_name_from_the_corpus():
+    """This page's title is "Open in app"."""
     report = bx.parse_report(fixture("report_775051.html"), 775051)
     snap, _ = bx.snapshot_for(FACEBOOK, report, NAMES)
     assert snap.app_name == "Facebook"
 
 
-def test_snapshot_nomme_les_pisteurs_connus_et_laisse_les_autres_nuls():
+def test_snapshot_names_known_trackers_and_leaves_the_others_null():
     report = bx.parse_report(fixture("report_775051.html"), 775051)
     snap, _ = bx.snapshot_for(FACEBOOK, report, NAMES)
-    par_id = {t["id"]: t["name"] for t in snap.trackers}
-    assert par_id[65] == "Facebook Ads"
-    assert par_id[392] is None
+    names_by_id = {t["id"]: t["name"] for t in snap.trackers}
+    assert names_by_id[65] == "Facebook Ads"
+    assert names_by_id[392] is None
 
 
-def test_snapshot_sans_catalogue_connu():
-    """La page publie ses pisteurs, pas le catalogue qui les a détectés — et pour un
-    rapport de 2019 ce catalogue n'existe plus."""
+def test_snapshot_has_no_catalogue_version():
+    """The page lists its trackers, not the catalogue that detected them."""
     report = bx.parse_report(fixture("report_100000.html"), 100000)
     entry = CorpusEntry(slug="garmin", handle="com.garmin.android.apps.phonelink",
                         app_name="Garmin")
@@ -186,18 +169,16 @@ def test_snapshot_sans_catalogue_connu():
     assert "report_updated" in snap.quality_flags
 
 
-def test_snapshot_refuse_un_autre_paquet():
-    """Même garde-fou qu'au backfill git, où il a écarté 94 révisions."""
+def test_snapshot_rejects_another_package():
     report = bx.parse_report(fixture("report_775051.html"), 775051)
-    autre = CorpusEntry(slug="fnac", handle="com.fnac.android", app_name="Fnac")
-    snap, issue = bx.snapshot_for(autre, report, NAMES)
+    other = CorpusEntry(slug="fnac", handle="com.fnac.android", app_name="Fnac")
+    snap, issue = bx.snapshot_for(other, report, NAMES)
     assert snap is None
     assert issue.reason == "handle_mismatch"
 
 
-def test_snapshot_refuse_une_date_illisible():
-    """Sans date de création le point n'a pas de place dans la série, et une place
-    fausse fabriquerait des fenêtres d'incertitude fausses."""
+def test_snapshot_rejects_an_unreadable_date():
+    """Without a date the snapshot has no place in the series."""
     report = bx.parse_report(fixture("report_775051.html"), 775051)
     report.created_at = None
     snap, issue = bx.snapshot_for(FACEBOOK, report, NAMES)
@@ -205,7 +186,7 @@ def test_snapshot_refuse_une_date_illisible():
     assert issue.reason == "missing_report_date"
 
 
-def test_snapshot_signale_une_version_divergente_entre_liste_et_detail():
+def test_snapshot_flags_a_version_that_differs_between_list_and_report():
     report = bx.parse_report(fixture("report_775051.html"), 775051)
     ref = bx.ReportRef(775051, "999.0", "google")
     snap, _ = bx.snapshot_for(FACEBOOK, report, NAMES, ref)
@@ -213,7 +194,7 @@ def test_snapshot_signale_une_version_divergente_entre_liste_et_detail():
     assert "version_mismatch" in snap.quality_flags
 
 
-def test_snapshot_sans_version_du_tout_est_marque():
+def test_snapshot_without_any_version_is_flagged():
     report = bx.parse_report(fixture("report_775051.html"), 775051)
     report.version_name = None
     snap, _ = bx.snapshot_for(FACEBOOK, report, NAMES, bx.ReportRef(775051, None, None))
@@ -221,10 +202,8 @@ def test_snapshot_sans_version_du_tout_est_marque():
     assert "missing_version_name" in snap.quality_flags
 
 
-def test_magasin_inconnu_ne_donne_pas_d_acquisition():
-    """Le schéma n'accepte que trois valeurs ; un poids venu d'une source non identifiée
-    n'est comparable à rien."""
+def test_unknown_store_gives_no_acquisition():
     report = bx.parse_report(fixture("report_775051.html"), 775051)
-    report.store = "boutique inconnue"
+    report.store = "unknown store"
     snap, _ = bx.snapshot_for(FACEBOOK, report, NAMES)
     assert snap.acquisition is None

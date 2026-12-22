@@ -1,4 +1,4 @@
-"""Reconstruction de snapshots exodus-git depuis l'historique du site. Pur."""
+"""Rebuild exodus-git snapshots from the site's git history. Pure: gitlog runs git."""
 
 from __future__ import annotations
 
@@ -26,29 +26,28 @@ class Issue:
     detail: str
 
 
+def _quality_flags(doc: dict) -> list[str]:
+    flags: list[str] = []
+    if not doc.get("version"):
+        flags.append("missing_version_name")
+    if not doc.get("report_date"):
+        flags.append("missing_report_date")
+    if not doc.get("trackers"):
+        flags.append("empty_trackers")
+    return flags
+
+
 def snapshots_for(entry: CorpusEntry,
                   revs: Iterable[RevisionBlob],
                   tracker_names: dict[int, str]) -> tuple[list[Snapshot], list[Issue]]:
-    """Snapshots exodus-git d'une application, dans l'ordre chronologique.
+    """One app's exodus-git snapshots, in the order of the revisions, and every rejection.
 
-    Quatre rejets, tous consignés — aucune panne silencieuse :
+    A revision with another app's handle is rejected: its permissions would corrupt the
+    series. The site also recommits unchanged records, so a (version, report_date) pair
+    counts once.
 
-    - JSON illisible ;
-    - blob qui n'est pas un objet : d'anciennes révisions de ces chemins portaient une
-      liste ;
-    - handle différent de celui du corpus. C'est le garde-fou important. --follow
-      détecte les renommages par similarité de contenu, et deux fiches Exodus ont une
-      structure quasi identique : la première révision de carrefour.json est en réalité
-      fnac.json. Sans ce rejet, la série de Carrefour démarrerait sur les permissions de
-      la Fnac et le premier diff serait une pure fabrication. 94 révisions sur l'ensemble
-      du corpus sont dans ce cas ;
-    - point de mesure déjà vu, à (version, report_date) égal : le site recommite des
-      fiches inchangées.
-
-    catalog_version reste null : le catalogue en vigueur au scan Exodus n'est pas
-    récupérable depuis git. Conséquence assumée — toutes les deltas de trackers issues
-    de ce backfill sortiront marquées catalog_unknown, seules leurs deltas de
-    permissions sont exploitables.
+    catalog_version stays null: git does not say which catalogue Exodus used, so tracker
+    deltas from this source are catalog_unknown. Permission deltas are usable.
     """
     snaps: list[Snapshot] = []
     issues: list[Issue] = []
@@ -65,7 +64,7 @@ def snapshots_for(entry: CorpusEntry,
             continue
         if doc.get("handle") != entry.handle:
             issues.append(Issue(rev.sha, "handle_mismatch",
-                                f"{doc.get('handle')!r} au lieu de {entry.handle!r}"))
+                                f"{doc.get('handle')!r} instead of {entry.handle!r}"))
             continue
 
         key = (doc.get("version"), doc.get("report_date"))
@@ -73,14 +72,6 @@ def snapshots_for(entry: CorpusEntry,
             issues.append(Issue(rev.sha, "duplicate_point", repr(key)))
             continue
         seen.add(key)
-
-        flags: list[str] = []
-        if not doc.get("version"):
-            flags.append("missing_version_name")
-        if not doc.get("report_date"):
-            flags.append("missing_report_date")
-        if not doc.get("trackers"):
-            flags.append("empty_trackers")
 
         snaps.append(Snapshot(
             handle=entry.handle,
@@ -95,7 +86,7 @@ def snapshots_for(entry: CorpusEntry,
             report_date=doc.get("report_date"),
             permissions=sorted(doc.get("permissions") or []),
             trackers=name_trackers(doc.get("trackers") or [], tracker_names),
-            quality_flags=flags,
+            quality_flags=_quality_flags(doc),
             provenance_ref=rev.sha,
         ))
 

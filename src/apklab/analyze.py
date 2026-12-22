@@ -1,9 +1,7 @@
-"""Analyse statique d'un APK. Avec `fetch`, le seul module à toucher un binaire.
+"""Static analysis of an APK already on disk. No network.
 
-Rien ici ne sort sur le réseau : l'APK est déjà sur le disque. Les faits produits sont
-ceux qu'aucune source existante ne donne — les poids par nature, les ABI embarquées, le
-nombre de méthodes — plus ceux qu'on doit pouvoir confronter à Exodus : permissions du
-manifeste et pisteurs détectés.
+Produces facts no other source publishes (size by kind, embedded ABIs, method count) and
+those to compare with Exodus: manifest permissions and detected trackers.
 """
 
 from __future__ import annotations
@@ -18,9 +16,8 @@ from . import evidence, keys
 from .corpus import CorpusEntry
 from .models import Snapshot
 
-# Le poids retenu par nature est le poids *compressé*, celui qui transite et qui occupe
-# l'appareil. Le poids décompressé ferait paraître lourde une application dont les
-# ressources se compressent bien, ce qui est l'inverse du signal éco-conception.
+# Sizes are *compressed*: what is downloaded. Uncompressed sizes would make an app whose
+# resources compress well look heavy.
 NATIVE_PREFIX = "lib/"
 ASSETS_PREFIX = "assets/"
 RES_PREFIXES = ("res/", "resources.arsc")
@@ -144,17 +141,13 @@ def reference_bytes(size_scope: str, total_bytes: int, size_parts: list[dict],
 
 
 def facts(path: Path, size_scope: str = "single-apk") -> ApkFacts:
-    """Les faits d'un APK déposé sur le disque.
+    """Facts of one APK on disk.
 
-    androguard est importé ici et pas en tête de module : les huit autres unités du
-    projet sont des fonctions pures sur JSON et doivent rester importables — et
-    testables — sans que l'analyseur soit installé.
-
-    Ses journaux sont coupés. En mode debug il émet plusieurs milliers de lignes par
-    APK, ce qui noierait le seul flux qui compte, le JSONL sur la sortie standard.
+    androguard is imported here so that the pure modules stay importable without it.
     """
     from loguru import logger
 
+    # androguard's debug logs would drown the output.
     logger.remove()
     import androguard
     from androguard.core.apk import APK
@@ -170,10 +163,7 @@ def facts(path: Path, size_scope: str = "single-apk") -> ApkFacts:
         dex = DEX(raw)
         classes.extend(_dotted(name) for name in dex.get_classes_names())
         methods += dex.header.method_ids_size
-        # Les hôtes sont reconnus dex par dex plutôt qu'à la fin : une grosse
-        # application porte des centaines de milliers de chaînes, dont il ne reste
-        # après filtrage que quelques dizaines. Les accumuler toutes pour n'en garder
-        # que celles-là ferait tenir en mémoire le pool de chaînes complet.
+        # Filtered per dex: a large app has hundreds of thousands of strings, too many to keep.
         domains.update(evidence.hosts(dex.get_strings()))
     domains.update(_config_domains(apk))
 
@@ -200,30 +190,22 @@ def facts(path: Path, size_scope: str = "single-apk") -> ApkFacts:
     return found
 
 
-# `<meta-data android:name="…" android:value="…"/>`, l'attribut porte l'espace de noms
-# Android complet dans l'arbre rendu par androguard.
+# androguard renders attributes such as `android:name` with their full namespace.
 _ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 
-# `<string name="google_api_key">AIza…</string>` dans les ressources décompilées.
+# `<string name="google_api_key">AIza…</string>` in the decompiled resources.
 _STRING_TAG = re.compile(r'<string name="([^"]+)">([^<]*)</string>')
 
 
 def credential_pairs(apk) -> list[tuple[str, str, str]]:
-    """Les couples (origine, nom, valeur) où un identifiant de compte peut se trouver.
+    """The (origin, name, value) triples where an account identifier may be found.
 
-    Deux origines, et il faut les deux. Le manifeste porte ce qu'un SDK lit au
-    démarrage — clé Maps, application Facebook. Les ressources portent ce que
-    `google-services.json` y a déversé au build : clé API Firebase, projet, expéditeur
-    FCM, qu'aucun manifeste ne montre.
-
-    Seules les chaînes de la configuration par défaut sont lues, pas les traductions :
-    une clé n'est pas localisée, et parcourir les quarante langues d'une grosse
-    application multiplierait le coût pour rendre les mêmes valeurs.
-
-    Les ressources d'un tiers sont de la donnée compilée par un outil qu'on ne
-    contrôle pas : leur échec est avalé, comme celui d'un XML de `network_security_config`.
+    Both origins are needed: the manifest holds what SDKs read at startup, the resources what
+    `google-services.json` put there at build time. Only default strings are read: keys are
+    not localized.
     """
     pairs: list[tuple[str, str, str]] = []
+    # Third-party compiled data: a part that cannot be decoded is skipped, not fatal.
     try:
         manifest = apk.get_android_manifest_xml()
     except Exception:                                           # noqa: BLE001
@@ -251,11 +233,7 @@ def credential_pairs(apk) -> list[tuple[str, str, str]]:
 
 
 def _merge_credentials(parts: list[ApkFacts]) -> list[dict]:
-    """Les identifiants de toutes les parts, dédoublonnés sur (famille, empreinte).
-
-    L'empreinte porte sur la valeur entière, elle identifie donc la clé sans qu'on ait
-    à la relire. C'est ce qui permet de réunir sans jamais re-mesurer.
-    """
+    """Credentials of all parts, deduplicated on (family, fingerprint of the full value)."""
     seen: dict[tuple[str, str], dict] = {}
     for part in parts:
         for found in part.credentials:
@@ -266,23 +244,11 @@ def _merge_credentials(parts: list[ApkFacts]) -> list[dict]:
 def merge(parts: list[ApkFacts], total_bytes: int, apk_sha256: str,
           size_scope: str = "merged-xapk",
           size_parts: list[dict] | None = None) -> ApkFacts:
-    """Les faits d'un ensemble de parts : identité du base, poids et code de toutes.
+    """Facts of a set of parts: identity from the base, sizes and code from all of them.
 
-    `parts[0]` est le base. C'est de lui que vient l'identité — handle, version_name,
-    niveaux de SDK — et de lui seul : un split porte le même `version_code` mais aucun
-    `version_name`. Le prendre pour référence marquerait `missing_version_name` un
-    snapshot d'application qui en a un.
-
-    Tout le reste s'agrège. Mesuré sur le XAPK Carrefour 23.6.0 : le base déclare
-    `native_bytes: 0` et aucune ABI, les 17,4 Mo de code natif et l'unique `arm64-v8a`
-    sont dans `config.arm64_v8a.apk`. Analyser le base seul publierait donc « application
-    sans code natif », ce qui est faux, et perdrait le poste de poids qui porte le signal
-    éco-conception du projet.
-
-    Les classes se réunissent pour la même raison, dans l'autre sens : un split de
-    fonctionnalité embarque son propre dex, donc ses propres classes de pisteur, que le
-    base ne porte pas. Ne pas les lire ne produirait pas une erreur mais un pisteur en
-    moins — un faux négatif silencieux, la pire erreur pour ce projet.
+    `parts[0]` must be the base: a split has no `version_name`. Everything else is combined,
+    because native code often sits in a split alone, and a feature split carries its own
+    tracker classes; ignoring them would be a silent false negative.
     """
     base = parts[0]
     return replace(
@@ -301,29 +267,17 @@ def merge(parts: list[ApkFacts], total_bytes: int, apk_sha256: str,
         dex_method_count=sum(part.dex_method_count for part in parts),
         class_names=sorted({name for part in parts for name in part.class_names}),
         domains=sorted({host for part in parts for host in part.domains}),
-        # Les identifiants de compte se réunissent comme les classes, et pour la même
-        # raison : un split de fonctionnalité porte ses propres ressources, donc
-        # parfois la seule occurrence d'une clé.
-        #
-        # **Ils se réunissent tels quels, jamais en rejouant `keys.scan`.** La première
-        # version le rejouait sur `value or value_prefix`, et un secret n'ayant pas de
-        # `value` par construction, elle re-empreignait les six caractères du préfixe :
-        # les clés Maps de France Travail, BeReal et Deliveroo sortaient avec la même
-        # empreinte — celle de la chaîne « AIzaSy » — et le corpus annonçait un compte
-        # partagé qui n'existait pas. La troncature est irréversible : ce qui est déjà
-        # tronqué ne peut plus être re-mesuré, seulement recopié.
+        # Copied as they are, never rescanned: a secret is stored truncated, and hashing the
+        # prefix again would give unrelated keys the same fingerprint.
         credentials=_merge_credentials(parts),
     )
 
 
 def facts_xapk(path: Path, work_dir: Path) -> tuple[ApkFacts, list[str]]:
-    """Faits d'un XAPK : explosion, analyse de chaque part, fusion. Rend aussi ses défauts.
+    """Merged facts of a XAPK, and its quality flags.
 
-    `apk_sha256` est celui du XAPK lui-même, pas d'un APK : il n'y a pas de binaire
-    unique à empreindre. Il reste vérifiable — un tiers qui retélécharge le même XAPK
-    retrouve la somme — mais il n'est **pas** comparable au sha publié par Exodus, qui
-    analyse un APK seul. D'où le drapeau `merged_xapk` sur le snapshot : la comparabilité
-    des empreintes est une propriété qu'on déclare, pas qu'on suppose.
+    `apk_sha256` is the XAPK's own hash. It is not comparable with the one Exodus publishes
+    for a single APK, hence the `merged_xapk` flag.
     """
     from . import xapk
 
@@ -331,10 +285,7 @@ def facts_xapk(path: Path, work_dir: Path) -> tuple[ApkFacts, list[str]]:
     parts = [facts(part) for part in bundle.parts]
     flags = ["merged_xapk"]
 
-    # Une part qui n'appartient pas au même paquet est un XAPK mal fabriqué par le
-    # miroir. L'identité venant du base, la série ne part pas sur la mauvaise
-    # application ; mais son poids et ses classes seraient ceux de deux applications
-    # mélangées, ce qui doit se lire dans la donnée et non se perdre dans un log.
+    # A malformed XAPK: identity stays right, but sizes and classes would mix two apps.
     if {part.handle for part in parts} - {parts[0].handle}:
         flags.append("xapk_handle_mismatch")
 
@@ -344,22 +295,16 @@ def facts_xapk(path: Path, work_dir: Path) -> tuple[ApkFacts, list[str]]:
     return merge(parts, bundle.parts_bytes, sha256(path), size_parts=size_parts), flags
 
 
-# `<domain includeSubdomains="true">exemple.fr</domain>` dans un network_security_config.
+# `<domain includeSubdomains="true">example.com</domain>` in a network_security_config.
 _DOMAIN_TAG = re.compile(r"<domain[^>]*>([^<]+)</domain>")
 
 
 def _config_domains(apk) -> set[str]:
-    """Les domaines déclarés dans le `network_security_config` de l'application.
+    """Domains declared in the app's `network_security_config`.
 
-    Ils valent mieux que ceux des chaînes : ils sont écrits par le développeur, pas
-    déduits d'une expression régulière, et une application qui épingle un certificat y
-    nomme l'hôte qu'elle contacte vraiment. Ils sont peu nombreux et souvent absents,
-    d'où leur rôle de complément et non de source principale.
-
-    La recherche porte sur `res/xml/`, l'emplacement conventionnel, et non sur toutes
-    les ressources : un gros APK porte des milliers de XML compilés, tous décodables et
-    aucun pertinent. Un XML illisible est sauté — c'est de la donnée tierce compilée par
-    un outil qu'on ne contrôle pas, et son échec ne doit pas emporter l'analyse.
+    Written by the developer, so more reliable than hosts guessed from strings, but often
+    absent. Only `res/xml/`, the conventional location, is searched: a large APK holds
+    thousands of irrelevant XML files.
     """
     from androguard.core.axml import AXMLPrinter
 
@@ -378,7 +323,7 @@ def _config_domains(apk) -> set[str]:
 
 
 def _dotted(name: str) -> str:
-    """Lcom/foo/Bar; -> com.foo.Bar, la forme sur laquelle portent les signatures."""
+    """Lcom/foo/Bar; -> com.foo.Bar, the form signatures are written for."""
     return name.strip("L;").replace("/", ".")
 
 
@@ -396,21 +341,15 @@ def snapshot_for(entry: CorpusEntry,
                  catalog_version: str,
                  observed_at: str,
                  acquisition: str = "manual") -> tuple[Snapshot | None, str | None]:
-    """Les faits d'un APK -> un snapshot apk-static, ou un refus motivé.
+    """An APK's facts -> an apk-static snapshot, or None and the reason for refusal.
 
-    Le handle du manifeste doit être celui du corpus. Un APK déposé à la main dans le
-    mauvais dossier, ou un paquet renommé par un miroir, fabriquerait une série qui
-    mélange deux applications — le même piège qu'au backfill git, ici sans garde-fou
-    naturel puisque c'est un humain qui a choisi le fichier.
-
-    Contrairement aux sources Exodus, `catalog_version` est renseigné : on sait avec
-    quelles signatures on vient de travailler. C'est ce qui rendra les deltas de
-    pisteurs enfin exploitables, une fois deux analyses statiques dans la même série.
+    The manifest's handle must match the corpus: a misplaced file or a package renamed by a
+    mirror would mix two apps in one series.
     """
     from .catalog import name_trackers
 
     if apk.handle != entry.handle:
-        return None, (f"le manifeste porte {apk.handle!r} et non {entry.handle!r}")
+        return None, f"the manifest says {apk.handle!r}, not {entry.handle!r}"
 
     flags: list[str] = []
     if not apk.version_name:
@@ -418,8 +357,7 @@ def snapshot_for(entry: CorpusEntry,
     if not tracker_ids:
         flags.append("empty_trackers")
     if len(apk.native_abis) > 1:
-        # Quatre ABI livrées à un appareil qui n'en utilise qu'une : du poids inutile par
-        # construction, et le vrai signal éco-conception du projet.
+        # A device uses only one ABI: the others are dead weight.
         flags.append("multi_abi")
     reference, reference_flags = reference_bytes(apk.size_scope, apk.total_bytes,
                                                  apk.size_parts, apk.native_bytes_by_abi)
