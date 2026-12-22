@@ -45,6 +45,11 @@ def _reference_delta(prev: dict, cur: dict, regressed: bool) -> dict:
             "flags": flags, "exploitable": not flags}
 
 
+def misses_splits(snap: dict) -> bool:
+    """Google Play serves the base APK alone; feature splits carry their own trackers."""
+    return snap.get("size_scope") == "base-only"
+
+
 def build_delta(prev: dict, cur: dict) -> dict:
     prev_perms, cur_perms = set(prev["permissions"]), set(cur["permissions"])
     prev_trk = {t["id"]: t.get("name") for t in prev["trackers"]}
@@ -63,6 +68,8 @@ def build_delta(prev: dict, cur: dict) -> dict:
         tracker_flags.append("catalog_unknown")
     elif prev_cat != cur_cat:
         tracker_flags.append("analyzer_shift")
+    if misses_splits(prev) != misses_splits(cur):
+        tracker_flags.append("partial_binary")
 
     # Règle 4 : le poids n'est comparable qu'entre deux analyses statiques du même
     # périmètre. Un XAPK fusionné contre un APK unique donnerait un écart de source

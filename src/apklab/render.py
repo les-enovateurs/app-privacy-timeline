@@ -14,6 +14,7 @@ MAX_NAMES = 4
 FLAG_LABELS = {
     "catalog_unknown": "catalogue inconnu des deux côtés",
     "analyzer_shift": "catalogues différents",
+    "partial_binary": "binaire partiel d'un côté",
     "version_regressed": "version en recul",
     "abi_changed": "ABI différentes",
     "abi_unknown": "ABI inconnues",

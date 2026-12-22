@@ -17,6 +17,8 @@ import json
 import re
 from datetime import datetime, timezone
 
+from .diff import misses_splits
+
 # Les seuls champs que le dépôt possède. Tout le reste appartient au site et n'est jamais
 # touché : `slug_playstore` sur 95 fiches, et les champs hérités du vieux scraper Exodus
 # — `uaid`, `apk_hash`, `created`, `downloads`… — sur trois. Les écraser ferait perdre au
@@ -153,12 +155,14 @@ def hold_removals(existing: dict | None, fields: dict, series: list[dict],
 
     # Le même point que celui publié : comparer les pisteurs d'une fiche au catalogue
     # d'une version qu'on ne publie pas mélangerait deux mesures.
-    référence = fait_foi(series).get("catalog_version") if series else None
+    publié = fait_foi(series) if series else {}
+    référence = publié.get("catalog_version")
     retenus = []
     for tracker in sorted(retirés):
         porteur = _dernier_porteur(series, tracker)
         comparable = (porteur is not None and référence is not None
-                      and porteur.get("catalog_version") == référence)
+                      and porteur.get("catalog_version") == référence
+                      and misses_splits(porteur) == misses_splits(publié))
         if not comparable:
             retenus.append(tracker)
     if not retenus:

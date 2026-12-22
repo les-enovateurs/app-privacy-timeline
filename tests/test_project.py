@@ -279,6 +279,15 @@ def test_un_retrait_dont_la_presence_vient_d_exodus_est_retenu():
     assert sortie["trackers"] == [1, 9] and retenus == [9]
 
 
+def test_a_removal_seen_only_on_a_base_apk_is_held():
+    fields = {"trackers": [1], "version": "2.0"}
+    série = [{**statique("1.9", [1, 9], when="2026-09-01T00:00:00+00:00"),
+              "size_scope": "merged-xapk"},
+             {**statique("2.0", [1]), "size_scope": "base-only"}]
+    sortie, retenus = project.hold_removals({"trackers": [1, 9]}, fields, série)
+    assert sortie["trackers"] == [1, 9] and retenus == [9]
+
+
 def test_deux_analyses_concordantes_ne_valent_pas_confrontation():
     """Grindr : nos deux analyses trouvent 19 pisteurs, la fiche en porte 31, et l'une
     de nos analyses porte sur la version qu'Exodus avait lui-même scannée. Ce n'est pas
