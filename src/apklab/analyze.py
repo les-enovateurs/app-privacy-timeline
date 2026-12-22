@@ -324,7 +324,7 @@ def _config_domains(apk) -> set[str]:
 
 def _dotted(name: str) -> str:
     """Lcom/foo/Bar; -> com.foo.Bar, the form signatures are written for."""
-    return name.strip("L;").replace("/", ".")
+    return name.removeprefix("L").removesuffix(";").replace("/", ".")
 
 
 def _as_int(value) -> int | None:
