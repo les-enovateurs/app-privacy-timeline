@@ -704,6 +704,9 @@ def cmd_export(args) -> int:
                           version=(doc["latest"] or {}).get("version_name"),
                           counts=doc["counts"])
 
+    previous = _previous_manifest(out / export.MANIFEST_NAME, args.app)
+    index = _with_others(index, previous.get("apps", []), args.app)
+    skipped = _with_others(skipped, previous.get("skipped", []), args.app)
     manifest = export.manifest(generated_at=_now(),
                                sources=[export.digest(p) for p in
                                         (ENDPOINTS_PATH, KEYS_PATH, CANDIDATES_PATH)],
@@ -727,6 +730,16 @@ def cmd_export(args) -> int:
     if path:
         print(f"report: {path}", file=sys.stderr)
     return 0
+
+
+def _previous_manifest(path: Path, app: str | None) -> dict:
+    """The manifest a one-app run must complete rather than replace; empty for --all."""
+    return (publish.read_manifest(path) or {}) if app else {}
+
+
+def _with_others(rows: list[dict], previous: list[dict], app: str | None) -> list[dict]:
+    others = [row for row in previous if row["slug"] != app]
+    return sorted([*others, *rows], key=lambda row: row["slug"])
 
 
 def _export_one(path: Path, doc: dict, args, totals: dict) -> str:
@@ -809,6 +822,9 @@ def cmd_publish(args) -> int:
         totals["files"] += 1
         _write_if_changed(out / relpath, text, args.write, totals)
 
+    previous = _previous_manifest(out / publish.MANIFEST_NAME, args.app)
+    index = _with_others(index, previous.get("apps", []), args.app)
+    catalog_version = previous.get("catalog_version") or catalog_version
     manifest_text = publish.dumps(publish.manifest(generated_at=_now(), apps=index,
                                                    catalog_version=catalog_version))
     print(manifest_text, end="")

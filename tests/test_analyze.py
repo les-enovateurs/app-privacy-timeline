@@ -283,3 +283,12 @@ def test_a_missing_reference_says_why_in_the_quality_flags(apk):
                                    "2026-09-23T10:00:00+00:00")
     assert snap.reference_bytes is None
     assert "reference_abi_missing" in snap.quality_flags
+
+
+@pytest.mark.parametrize("raw, dotted", [
+    ("Lcom/foo/Bar;", "com.foo.Bar"),
+    ("Lcom/foo/HTML;", "com.foo.HTML"),
+    ("LLogin;", "Login"),
+])
+def test_only_the_dex_markers_are_removed_from_a_class_name(raw, dotted):
+    assert analyze._dotted(raw) == dotted

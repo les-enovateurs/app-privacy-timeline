@@ -146,3 +146,18 @@ def test_a_missing_corpus_document_stops_the_command(lab, capsys):
     store_snapshot(lab)
     assert run(lab, "--write") == 1
     assert "endpoints.json" in capsys.readouterr().err
+
+
+def test_a_one_app_run_keeps_the_other_apps_in_the_manifest(lab):
+    store_snapshot(lab)
+    run(lab, "--write")
+    path = lab / "dist-public" / "manifest.json"
+    manifest = json.loads(path.read_text("utf-8"))
+    other = dict(manifest["apps"][0], slug="a", handle="com.app.a")
+    path.write_text(json.dumps(dict(manifest, apps=[other, *manifest["apps"]])), "utf-8")
+
+    assert run(lab, "--write") == 0
+
+    after = json.loads(path.read_text("utf-8"))
+    assert [app["slug"] for app in after["apps"]] == ["a", "x"]
+    assert after["app_count"] == 2

@@ -166,3 +166,18 @@ def test_the_manifest_is_printed_on_stdout(lab, capsys):
     doc = json.loads(capsys.readouterr().out)
     assert doc["dataset_version"] == export.DATASET_VERSION
     assert doc["apps"][0]["slug"] == "x"
+
+
+def test_a_one_app_run_keeps_the_other_apps_in_the_manifest(lab):
+    store_snapshot(lab)
+    run(lab, "--write")
+    path = lab / "dist" / "manifest.json"
+    manifest = json.loads(path.read_text("utf-8"))
+    other = dict(manifest["apps"][0], slug="a", handle="com.app.a")
+    path.write_text(json.dumps(dict(manifest, apps=[other, *manifest["apps"]])), "utf-8")
+
+    assert run(lab, "--write") == 0
+
+    after = json.loads(path.read_text("utf-8"))
+    assert [app["slug"] for app in after["apps"]] == ["a", "x"]
+    assert after["app_count"] == 2
