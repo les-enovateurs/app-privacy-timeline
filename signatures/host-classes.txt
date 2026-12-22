@@ -1,19 +1,18 @@
-# Classement manuel des hôtes que les règles structurelles ne tranchent pas.
+# Manual classification of the hosts that the structural rules cannot settle.
 #
-#   <classe> <hôte>        classe cet hôte exactement
-#   <classe> .<suffixe>    classe l'hôte et tous ses sous-domaines
+#   <class> <host>        classifies exactly this host
+#   <class> .<suffix>     classifies the host and all its subdomains
 #
-# Classes : endpoint, doc, placeholder, code, invalid — cf. src/apklab/endpoints.py.
-# L'hôte exact gagne sur le suffixe. Les règles structurelles gagnent sur ce fichier :
-# rien ici ne peut déclarer endpoint ce qui n'est pas un hôte.
+# Classes: endpoint, doc, placeholder, code, invalid, infra; see src/apklab/endpoints.py.
+# An exact host beats a suffix. The structural rules beat this file: nothing here can turn
+# a non-host into an endpoint.
 #
-# Curé à la main sur les 730 hôtes distincts des onze premières applications analysées,
-# le 2026-09-10. Incomplet par construction : chaque passe en ajoute.
+# Curated by hand since 2026-09-10, starting from the 730 distinct hosts of the first eleven
+# apps analysed. Incomplete by design: each run adds some.
 
 # ---------------------------------------------------------------- doc
-# Domaines réels que l'application ne contacte pas : espaces de noms XML, portails de
-# documentation, consoles d'éditeur, suivis d'issues. Ils viennent des chaînes de
-# bibliothèques XML et des commentaires compilés, jamais d'un appel réseau.
+# Real domains the app does not contact: XML namespaces, documentation portals, vendor
+# consoles, issue trackers. They come from strings compiled into libraries.
 doc .w3.org
 doc xml.org
 doc xmlpull.org
@@ -62,9 +61,9 @@ doc www.mozilla.org
 doc wikipedia.org
 
 # ---------------------------------------------------------------- placeholder
-# Gabarits d'exemple et endpoints de test laissés dans le binaire. Les labels
-# `example`, `dummy`, `fake`, `test`, `mock`, `whatever`, `toto` sont déjà reconnus par
-# la structure ; seuls les autres sont listés ici.
+# Example templates and test endpoints left in the binary. Labels such as `example`,
+# `dummy`, `fake`, `test` or `mock` are already recognised by the structural rules; only
+# the others are listed here.
 placeholder .pstmn.io
 placeholder api.mocki.io
 placeholder obplaceholder.click.com
@@ -79,9 +78,9 @@ placeholder images.unsplash.com
 placeholder upload.wikimedia.org
 
 # ---------------------------------------------------------------- code
-# Du code pris pour un hôte sous un TLD fort, que la règle du TLD faible ne rattrape
-# donc pas. Les identifiants sous `.id`, `.app`, `.io`, `.info` — `user.id`,
-# `dispatchers.io`, `filled.info` — sortent déjà en `code` par défaut.
+# Code mistaken for a host under a strong TLD, which the weak TLD rule therefore misses.
+# Identifiers under `.id`, `.app`, `.io` or `.info` (`user.id`, `dispatchers.io`,
+# `filled.info`) are already `code` by default.
 code ro.build.display.id
 code ro.vivo.os.build.display.id
 code iamcache.braze
@@ -89,9 +88,9 @@ code long.open.weixin.qq.com
 code open.weixin.qq.com
 
 # ---------------------------------------------------------------- endpoint
-# Vrais endpoints sous TLD faible, qui sortiraient en `code` sans cette déclaration.
-# C'est la moitié utile du fichier : sans elle, Adjust, AppsFlyer, OneTrust, Screeb,
-# DataDome et Fingerprint disparaîtraient du dataset.
+# Real endpoints under a weak TLD, which would be `code` without this declaration. Without
+# them, Adjust, AppsFlyer, OneTrust, Screeb, DataDome and Fingerprint would vanish from the
+# dataset.
 endpoint adj.st
 endpoint adjust.io
 endpoint .adjust.io
@@ -131,11 +130,9 @@ endpoint .leboncoin.info
 endpoint .valiuz.io
 endpoint www.blablacar.id
 
-# Ajouts du 2026-09-10, deuxième passe (France Travail, Deliveroo, BeReal, Duolingo,
-# Flo Health) : 73 nouveaux hôtes sous TLD faible, dont ceux-ci sont de vrais endpoints.
-# Le reste de la fournée est bien du code — attributs sémantiques OpenTelemetry
-# (`span.id`, `host.cpu.model.id`, `messaging.message.id`), jetons de design
-# (`color.foreground.neutral.normal.on.app`), et la série des icônes Material.
+# Added on 2026-09-10, second run (France Travail, Deliveroo, BeReal, Duolingo, Flo Health):
+# the real endpoints among 73 new hosts under a weak TLD. The rest is code: OpenTelemetry
+# attributes (`span.id`, `host.cpu.model.id`), design tokens, Material icons.
 endpoint axon.ai
 endpoint atom-data.io
 endpoint bidmachine.io
@@ -155,19 +152,17 @@ endpoint .scdn.co
 endpoint .clarium.io
 endpoint www.voodoo.io
 
-# Site d'un standard, pas un endpoint : les attributs sémantiques OpenTelemetry citent
-# leur propre domaine dans leurs constantes.
+# A standard's website, not an endpoint: the OpenTelemetry semantic attributes mention
+# their own domain in their constants.
 doc opentelemetry.io
 
 # ---------------------------------------------------------------- infra
-# Hôtes réels qu'une application joint sans qu'aucun tiers y reçoive de donnée : synchro
-# d'horloge, et hôtes virtuels servis localement. Ils passent les règles structurelles
-# — ce sont de vrais noms de domaine — et gonflent le compte des « sociétés tierces »
-# d'un bruit que personne ne peut interpréter. 49 occurrences sur le corpus au 2026-09-11.
+# Real hosts an app reaches without any third party receiving data: clock synchronisation,
+# and virtual hosts served locally. The structural rules would class them as endpoints and
+# inflate the number of third parties.
 infra .pool.ntp.org
 infra pool.ntp.org
-# `appassets.androidplatform.net` n'est contacté sur aucun réseau : WebViewAssetLoader
-# s'en sert comme origine pour servir des fichiers embarqués dans l'APK. Le publier
-# comme destinataire serait faux, pas seulement inutile.
+# `appassets.androidplatform.net` is never contacted over a network: WebViewAssetLoader uses
+# it as the origin for files bundled in the APK. Publishing it as a recipient would be false.
 infra appassets.androidplatform.net
 infra .androidplatform.net

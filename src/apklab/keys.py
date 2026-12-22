@@ -1,28 +1,14 @@
-"""Les identifiants de compte SDK écrits en clair dans l'APK.
+"""SDK account identifiers written in clear in the APK.
 
-Un pisteur détecté dit *quel* SDK est embarqué. Une clé de SDK dit *quel compte* chez ce
-SDK, donc quel contrat lie l'éditeur au sous-traitant — l'information qu'un rapport
-RGPD réclame et qu'aucun catalogue de signatures ne porte. Elle est aussi la preuve la
-plus dure que produit ce projet : ni heuristique, ni corrélation, une valeur écrite par
-le développeur dans son manifeste ou ses ressources.
+A detected tracker says *which* SDK is embedded; its key says *which account*, hence which
+contract binds the publisher to the processor. Identifiers are recognised by name
+(`facebook_app_id`) or by the shape of their value (`AIza…`), which also finds accounts
+stored under unexpected names.
 
-Deux voies de reconnaissance, et la seconde est la seule qui découvre :
-
-- **par nom** — `com.google.android.geo.API_KEY`, `facebook_app_id`, `io.sentry.dsn`.
-  Sûre, mais ne trouve que ce qui est déjà dans la liste.
-- **par forme de valeur** — `AIza…` est une clé Google, `pk_live_…` une clé Stripe,
-  `AKIA…` un identifiant AWS, quel que soit le nom sous lequel elle est rangée. C'est
-  ce qui fait remonter un compte qu'on ne cherchait pas.
-
-**Ce qui est publié est tronqué.** Une clé cliente embarquée dans un APK est publique
-par construction, mais un dataset qui la republie en entier fournit un moyen de la
-consommer aux frais de l'éditeur — et l'empreinte suffit à tout ce qui nous intéresse :
-prouver la présence, et voir la rotation d'une version à l'autre. Les *identifiants* de
-compte qui ne sont pas des secrets — identifiant d'application Facebook, projet
-Firebase — sont gardés entiers : c'est précisément le nom du compte qui fait le fait.
-
-Module pur : il reçoit des couples (origine, nom, valeur) déjà extraits du binaire par
-`analyze`, et rend des dicts. Rien ici n'ouvre un APK.
+**Secrets are published truncated.** A key embedded in an APK is public, but republishing
+it whole would let anyone use it at the publisher's expense; a prefix and a digest are
+enough to prove it is there and to see it rotate. Identifiers that only name an account
+(Facebook app, Firebase project) are kept whole.
 """
 
 from __future__ import annotations
@@ -32,29 +18,24 @@ import re
 from dataclasses import dataclass
 from typing import Iterable
 
-# Longueur du préfixe rendu en clair pour un secret. Six caractères identifient le
-# fournisseur (`AIzaSy`, `pk_liv`) sans rendre la valeur utilisable.
+# Characters of a secret shown in clear: enough to identify the provider (`AIzaSy`).
 PREFIX = 6
 
-# Longueur de l'empreinte. Douze hexadécimaux suffisent à comparer deux versions ; la
-# somme entière donnerait à qui possède un dictionnaire de clés le moyen de la retrouver.
+# Digest length: enough to compare two versions, while a full hash would let anyone
+# holding a list of keys look the value up.
 DIGEST = 12
 
-# Une valeur de manifeste peut être une *référence* de ressource non résolue plutôt
-# qu'une valeur : `@7F14005A`, `@string/maps_key`, `?attr/…`. Mesuré à la passe du
-# 2026-09-10 : Deliveroo rangeait sa clé Maps derrière `@7F140…`, et l'outil annonçait
-# « clé API Google Maps » sur une chaîne qui n'en est pas une. La résoudre demanderait
-# de rejouer la table des ressources par configuration ; l'écarter coûte un faux négatif
-# visible et évite d'affirmer un compte qu'on n'a jamais lu.
+# An unresolved resource reference (`@7F14005A`, `@string/maps_key`, `?attr/…`) is not a
+# value. Skipping it costs a visible false negative instead of claiming an unread account.
 _REFERENCE = re.compile(r"^[@?]")
 
 
 @dataclass(frozen=True)
 class Pattern:
-    """Une famille d'identifiants. `name` reconnaît le rangement, `value` la forme.
+    """A family of identifiers. `name` matches where it is stored, `value` its shape.
 
-    `secret` décide de la publication : une clé qui autorise un appel facturé est
-    tronquée, un identifiant qui nomme seulement le compte est gardé entier.
+    `secret` controls publication: a key that authorises billed calls is truncated, an
+    identifier that only names the account is kept whole.
     """
     id: str
     label: str
@@ -63,10 +44,8 @@ class Pattern:
     secret: bool = True
 
 
-# Reconnaissances tenues à la main. L'ordre compte : la première famille qui reconnaît
-# gagne, donc les noms précis passent avant les formes génériques — sans quoi
-# `com.google.android.geo.API_KEY` serait rendu sous l'étiquette « clé Google » et on
-# perdrait l'information qu'il s'agit de Maps.
+# Order matters: the first family to match wins, so precise names come before generic
+# shapes. Otherwise a Maps key would be reported as just a Google key.
 PATTERNS: tuple[Pattern, ...] = (
     Pattern("google-maps", "clé API Google Maps",
             r"^com\.google\.android\.(geo|maps\.v2)\.API_KEY$", None),
@@ -109,9 +88,7 @@ PATTERNS: tuple[Pattern, ...] = (
     Pattern("aws-access-key", "identifiant d'accès AWS", None, r"^AKIA[0-9A-Z]{16}$"),
     Pattern("google-oauth-client", "client OAuth Google", None,
             r"^\d{9,}-[a-z0-9]{16,}\.apps\.googleusercontent\.com$", secret=False),
-    # Dernière de la liste, volontairement : toute clé Google non reconnue par son nom.
-    # Elle rattrape les rangements exotiques — un `AIza…` dans une ressource au nom
-    # maison — au prix d'une étiquette imprécise, ce qui reste mieux que rien.
+    # Last on purpose: catches any Google key that no name above recognised.
     Pattern("google-api-key", "clé API Google", None, r"^AIza[0-9A-Za-z_\-]{35}$"),
 )
 
@@ -123,13 +100,7 @@ _COMPILED = tuple(
 
 
 def match(name: str, value: str) -> tuple[int, Pattern] | None:
-    """La famille qui reconnaît ce couple et son rang, ou rien.
-
-    Le nom d'abord, la forme ensuite : `com.google.android.geo.API_KEY` doit sortir
-    sous « clé Maps » et non sous « clé Google », que les deux reconnaissances
-    s'appliquent ou non. Le rang est rendu parce qu'il *est* la précision : il sert à
-    trancher quand la même valeur est reconnue deux fois, sous deux rangements.
-    """
+    """The first family that recognises this pair, with its rank (lower is more precise)."""
     for rank, (pattern, name_re, value_re) in enumerate(_COMPILED):
         if name_re and name and name_re.search(name):
             return rank, pattern
@@ -139,11 +110,7 @@ def match(name: str, value: str) -> tuple[int, Pattern] | None:
 
 
 def redact(value: str, secret: bool) -> dict:
-    """La valeur telle qu'elle sera publiée : entière, ou préfixe et empreinte.
-
-    L'empreinte porte sur la valeur entière : c'est elle qui permet de dire « la clé a
-    changé entre 6.29 et 6.30 » sans jamais avoir republié la clé.
-    """
+    """The value as it will be published: prefix and digest, plus the whole if not secret."""
     digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:DIGEST]
     found = {"value_prefix": value[:PREFIX], "value_sha256": digest,
              "value_length": len(value)}
@@ -153,15 +120,10 @@ def redact(value: str, secret: bool) -> dict:
 
 
 def scan(pairs: Iterable[tuple[str, str, str]]) -> list[dict]:
-    """Des couples (origine, nom, valeur) -> les identifiants reconnus, dédoublonnés.
+    """(origin, name, value) triples -> recognised identifiers, deduplicated by value.
 
-    Le dédoublonnage porte sur la *valeur* et non sur le nom : les outils de build
-    déversent la même clé Google dans le manifeste et dans les ressources, sous deux
-    noms différents, et deux faits pour une clé laisseraient croire à deux comptes.
-
-    Quand une valeur est reconnue deux fois, c'est le rangement le plus précis qui est
-    gardé — `com.google.android.geo.API_KEY` bat `cle_maison` sur la même clé, alors
-    que l'ordre de lecture aurait pu donner l'inverse.
+    Build tools write the same key to the manifest and the resources under two names;
+    two facts would suggest two accounts. The most precise match is kept.
     """
     seen: dict[str, tuple[int, dict]] = {}
     for origin, name, value in pairs:
@@ -184,17 +146,10 @@ def scan(pairs: Iterable[tuple[str, str, str]]) -> list[dict]:
 
 
 def collect(evidences: Iterable[dict]) -> list[dict]:
-    """Les preuves du corpus -> un identifiant de compte par entrée, les plus répandus d'abord.
+    """Corpus evidence -> one entry per account identifier, most widespread first.
 
-    L'agrégation répond à la question qu'une passe application par application ne peut
-    pas poser : **cette clé est-elle celle de l'éditeur ?** Mesuré à la passe du
-    2026-09-10 — France Travail et BeReal portent la *même* clé Maps, empreinte
-    identique. Deux éditeurs sans rapport ne partagent pas un compte : c'est la valeur
-    par défaut d'une bibliothèque embarquée par les deux. Un compte partagé ne dit donc
-    rien de l'éditeur, et tout de la bibliothèque.
-
-    `shared` est rendu, pas appliqué. Deux applications d'un même éditeur partagent
-    légitimement un projet Firebase, et c'est un fait à lire, pas un doublon à écarter.
+    `shared` is reported, not acted on: a key found in unrelated publishers' apps is
+    probably an embedded library's default, but one publisher's apps may share a project.
     """
     seen: dict[tuple[str, str], dict] = {}
     for doc in evidences:

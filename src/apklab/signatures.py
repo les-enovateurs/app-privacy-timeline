@@ -1,15 +1,8 @@
-"""Catalogue de signatures de pisteurs et détection dans une liste de classes.
+"""Tracker signature catalog, and detection in a list of class names.
 
-Cet étage remplace `exodus-core`, qui refuse de s'installer ailleurs que sur Linux
-(« we do not support your platform darwin ») alors que la collecte tourne en local sur
-un poste macOS. Ce qu'il apportait tient en une ligne : chaque pisteur porte une
-`code_signature`, une expression régulière cherchée dans les noms de classes du dex.
-On garde ce contrat mot pour mot — c'est lui qui rend nos résultats comparables à ceux
-d'Exodus, condition pour mélanger les deux sources dans une même série.
-
-La fidélité de cette réécriture n'est pas décrétée, elle se mesure : l'itération 4
-compare notre analyse d'une version aux pisteurs du rapport Exodus de la même version.
-Une divergence signifie que ce module est faux, et on l'apprend avant d'automatiser.
+Replaces `exodus-core`, which only installs on Linux, and keeps its contract: each
+tracker's `code_signature` is a regex searched in the dex class names. That contract is
+what makes our results comparable with Exodus reports.
 """
 
 from __future__ import annotations
@@ -21,9 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-# L'API publique des pisteurs, à récupérer quand l'hôte est joignable. Le catalogue est
-# ensuite versionné dans le dépôt : sans lui figé, un nombre de pisteurs ne veut rien
-# dire, et une analyse d'il y a six mois n'est plus rejouable.
+# Fetched once, then versioned in this repository: a tracker count means nothing without the
+# frozen catalog that produced it.
 CATALOG_URL = "https://reports.exodus-privacy.eu.org/api/trackers"
 
 
@@ -39,16 +31,15 @@ class CatalogError(Exception):
 
 
 def parse_catalog(payload: dict) -> list[Tracker]:
-    """La charge de /api/trackers -> des pisteurs utilisables.
+    """An /api/trackers payload -> usable trackers.
 
-    Le service rend `{"trackers": {"1": {...}, ...}}`, l'id étant la clé et non un
-    champ. Les pisteurs sans signature de code existent — Exodus en catalogue certains
-    sur leur seule signature réseau — et sont écartés ici : on ne les détecterait jamais
-    dans un dex, les garder gonflerait le catalogue sans rien détecter.
+    The payload is `{"trackers": {"1": {...}, ...}}`, keyed by id. Trackers without a code
+    signature (Exodus knows some by network signature only) can never be found in a dex, so
+    they are dropped.
     """
     trackers = payload.get("trackers")
     if not isinstance(trackers, dict):
-        raise CatalogError("charge inattendue : pas de dictionnaire « trackers »")
+        raise CatalogError("unexpected payload: no 'trackers' dictionary")
     out = []
     for key, entry in trackers.items():
         signature = (entry.get("code_signature") or "").strip()
@@ -59,11 +50,9 @@ def parse_catalog(payload: dict) -> list[Tracker]:
 
 
 def catalog_version(raw: bytes, date: str) -> str:
-    """AAAA-MM-JJ/<nb>/sha256:<court>, même format que le catalogue de noms du site.
+    """`YYYY-MM-DD/<count>/sha256:<short>`, the format of the site's name catalog.
 
-    La date est celle de la récupération, pas celle de la publication : Exodus ne
-    versionne pas sa liste. C'est une approximation assumée, et c'est déjà tout ce qu'il
-    faut pour dire « ces deux analyses n'ont pas vu le même catalogue ».
+    The date is when the list was fetched: Exodus does not version it.
     """
     payload = json.loads(raw.decode("utf-8"))
     return (f"{date}/{len(payload.get('trackers') or {})}/"
@@ -71,95 +60,68 @@ def catalog_version(raw: bytes, date: str) -> str:
 
 
 def load(path: Path, corrections: Path | None = None) -> tuple[list[Tracker], str]:
-    """Un catalogue local -> ses pisteurs et son identifiant de version.
+    """A local catalog -> its trackers and its version identifier.
 
-    Le fichier porte les deux : la liste et la version sous laquelle elle a été figée.
-    Les séparer laisserait fatalement une analyse revendiquer une version de catalogue
-    qui n'est pas celle avec laquelle elle a tourné.
-
-    Les corrections locales, s'il y en a, sont appliquées ici et **changent
-    l'identifiant de version** : une analyse faite avec un catalogue corrigé n'est pas
-    comparable à une analyse faite sans, et le snapshot doit pouvoir le dire.
+    Local corrections **change the identifier**: an analysis made with a corrected catalog is
+    not comparable with one made without.
     """
     doc = json.loads(path.read_text("utf-8"))
     trackers = parse_catalog(doc)
     version = doc.get("catalog_version") or "inconnu"
     if corrections and corrections.exists():
         raw = corrections.read_bytes()
-        trackers, appliquées, orphelines = apply_corrections(
+        trackers, applied, orphans = apply_corrections(
             trackers, json.loads(raw.decode("utf-8")))
-        if appliquées:
-            version += f"+corr:{appliquées}/sha256:{hashlib.sha256(raw).hexdigest()[:12]}"
-        if orphelines:
-            # Le module est pur : il rend l'information, la CLI la dit. Une correction
-            # orpheline est devenue inutile ou porte un mauvais identifiant, et les deux
-            # se règlent en la retirant du fichier.
-            LAST_ORPHANS[:] = orphelines
+        if applied:
+            version += f"+corr:{applied}/sha256:{hashlib.sha256(raw).hexdigest()[:12]}"
+        if orphans:
+            LAST_ORPHANS[:] = orphans
     return trackers, version
 
 
-# Consignation des corrections orphelines de la dernière lecture. Une liste de module
-# plutôt qu'un retour de plus : `load` est appelée par six commandes qui n'ont pas
-# toutes de quoi remonter un troisième élément, et l'information est un avertissement,
-# pas un résultat.
+# Orphan corrections from the last `load` that had any; the CLI prints them as a warning.
 LAST_ORPHANS: list[int] = []
 
 
 def apply_corrections(trackers: list[Tracker],
                       doc: dict) -> tuple[list[Tracker], int, list[int]]:
-    """Étend les signatures d'Exodus là où le SDK a été renommé sous elles.
+    """Fix Exodus signatures that no longer match an SDK, usually because it was renamed.
 
-    Mesuré le 2026-09-10 : Vungle se cherche par `com.vungle.publisher.` et
-    `com.vungle.warren.`, Braze par `com.appboy`. Les deux SDK ont été renommés —
-    `com.vungle.ads`, `com.braze` — et nos propres candidats les remontaient donc comme
-    des pisteurs inconnus alors qu'ils sont catalogués depuis des années. Ne rien faire
-    reviendrait à publier « pas de Braze » sur une application qui l'embarque.
+    Returns the trackers, the number of corrections applied, and the orphan ids.
 
-    Trois garde-fous, parce qu'éditer la donnée d'un tiers est exactement le genre de
-    chose qui se retourne contre soi six mois plus tard.
-
-    1. **Une correction ajoute, sauf restriction déclarée.** La signature d'origine doit
-       rester textuellement dans la corrigée : une correction qui la remplacerait pourrait
-       *retirer* une détection sans que personne ne le voie — un faux négatif silencieux.
-       Le cas inverse existe aussi : Pangle se cherchait par `com.bytedance` et comptait
-       comme régie publicitaire deux bibliothèques d'interception open source de
-       ByteDance (Lexibook ELO A.I., 2026-12-12). Une restriction porte donc
-       `narrows: true` et la liste des binaires où le faux positif a été vu.
-    2. **Un identifiant inconnu du catalogue est consigné et sauté**, jamais appliqué —
-       même traitement qu'une signature illisible, et pour la même raison : le catalogue
-       est de la donnée tierce qui bouge sous nos pieds. Une correction devenue orpheline
-       après une mise à jour d'Exodus ne doit pas empêcher toutes les commandes de
-       tourner ; elle doit se voir et se retirer. Ce fichier corrige Exodus, il n'invente
-       pas de pisteur.
-    3. **Chaque correction porte son motif et l'endroit où le nouveau nom a été vu.**
-       Sans quoi personne ne saura, à la prochaine mise à jour du catalogue, laquelle
-       est devenue inutile — ni quoi signaler en amont.
+    - A correction only adds: it must contain the upstream signature verbatim, or it could
+      silently remove detections. Removing some requires `narrows: true` and the binaries
+      where the false positive was seen.
+    - An id missing from the catalog is recorded and skipped: the upstream list changes, and
+      a stale correction must be visible without breaking every command.
+    - Each correction says why it exists and where the new name was observed, so that it can
+      be dropped once Exodus catches up.
     """
-    par_id = {t.id: t for t in trackers}
-    corrigés = dict(par_id)
-    orphelines: list[int] = []
+    by_id = {t.id: t for t in trackers}
+    corrected = dict(by_id)
+    orphans: list[int] = []
     for entry in doc.get("corrections") or []:
-        tracker = par_id.get(int(entry["id"]))
+        tracker = by_id.get(int(entry["id"]))
         if tracker is None:
-            orphelines.append(int(entry["id"]))
+            orphans.append(int(entry["id"]))
             continue
         if not (entry.get("why") and entry.get("observed_in")):
-            raise CatalogError(f"correction sans motif ni observation : {entry['id']}")
-        étendue = entry["code_signature"]
+            raise CatalogError(f"correction without a reason or an observation: {entry['id']}")
+        signature = entry["code_signature"]
         # A narrowing removes detections, so it must say so and name the false positives
         # it removes; anything else that drops the upstream signature is refused.
         if entry.get("narrows"):
             if not entry.get("false_positive_in"):
                 raise CatalogError(
-                    f"la restriction du pisteur {tracker.id} ({tracker.name}) ne nomme "
-                    f"aucun faux positif : une restriction se justifie par un binaire")
-        elif tracker.code_signature not in étendue:
+                    f"the narrowing of tracker {tracker.id} ({tracker.name}) names no false "
+                    f"positive: a narrowing must be justified by a binary")
+        elif tracker.code_signature not in signature:
             raise CatalogError(
-                f"la correction du pisteur {tracker.id} ({tracker.name}) ne contient pas "
-                f"la signature d'origine : une correction ajoute, elle ne remplace pas")
-        corrigés[tracker.id] = Tracker(tracker.id, tracker.name, étendue)
-    appliquées = len(doc.get("corrections") or []) - len(orphelines)
-    return sorted(corrigés.values(), key=lambda t: t.id), appliquées, orphelines
+                f"the correction of tracker {tracker.id} ({tracker.name}) does not contain "
+                f"the upstream signature: a correction adds, it does not replace")
+        corrected[tracker.id] = Tracker(tracker.id, tracker.name, signature)
+    applied = len(doc.get("corrections") or []) - len(orphans)
+    return sorted(corrected.values(), key=lambda t: t.id), applied, orphans
 
 
 @dataclass
@@ -186,9 +148,9 @@ def load_retractions(path: Path) -> Retractions:
     out: Retractions = {}
     for entry in json.loads(path.read_text("utf-8")).get("retractions") or []:
         if not (entry.get("why") and entry.get("checked_at") and entry.get("versions")):
-            raise CatalogError(f"retrait sans motif, date ou version : {entry.get('id')}")
+            raise CatalogError(f"retraction without a reason, date or version: {entry.get('id')}")
         if "id" not in entry and not (entry.get("exclude") or entry.get("unreadable")):
-            raise CatalogError(f"retrait sans objet : {entry['handle']}")
+            raise CatalogError(f"retraction without a target: {entry['handle']}")
         for version in entry["versions"]:
             item = out.setdefault((entry["handle"], version), Retraction(set()))
             if "id" in entry:
@@ -229,15 +191,11 @@ class Detection:
 
 
 def detect(class_names: Iterable[str], trackers: Iterable[Tracker]) -> Detection:
-    """Les pisteurs dont la signature apparaît dans les noms de classes.
+    """Trackers whose signature appears in the class names.
 
-    La recherche porte sur les noms joints par des sauts de ligne, comme chez Exodus :
-    une signature du type `com.google.android.gms.ads` doit pouvoir matcher au milieu
-    d'un nom complet, pas seulement en préfixe exact.
-
-    Une signature qui n'est pas une regex valide est consignée et sautée. Le catalogue
-    est de la donnée tierce : une entrée cassée ne doit pas faire échouer l'analyse
-    entière, mais elle ne doit pas non plus disparaître en silence.
+    Signatures match anywhere in a full name, as in Exodus, not only as a prefix. An invalid
+    regex is recorded and skipped: one broken third-party entry must neither fail the
+    analysis nor vanish silently.
     """
     haystack = "\n".join(sorted(set(class_names)))
     found: list[int] = []

@@ -1,8 +1,7 @@
-"""Analyse statique, sur un vrai APK.
+"""Static analysis, on a real APK.
 
-La fixture est `org.fdroid.fdroid.privileged` 0.2.13, 46 Ko, Apache-2.0 : un binaire
-réel, minuscule, dont la licence autorise explicitement la copie — d'où l'exception à la
-règle « aucun APK versionné », qui vise la redistribution de binaires tiers.
+The fixture is `org.fdroid.fdroid.privileged` 0.2.13 (46 KB). No other third-party APK is
+versioned here; this one's Apache-2.0 license explicitly allows copying it.
 """
 
 from dataclasses import replace
@@ -27,31 +26,29 @@ def apk():
     return analyze.facts(APK)
 
 
-def test_identite_lue_du_manifeste(apk):
+def test_identity_is_read_from_the_manifest(apk):
     assert apk.handle == HANDLE
     assert apk.version_name == "0.2.13"
     assert apk.version_code == 2130
 
 
-def test_permissions_du_manifeste(apk):
+def test_permissions_are_read_from_the_manifest(apk):
     assert apk.permissions == ["android.permission.DELETE_PACKAGES",
                                "android.permission.INSTALL_PACKAGES"]
 
 
-def test_niveaux_d_api(apk):
-    """min_sdk qui monte = obsolescence logicielle mesurable ; target_sdk décide des
-    restrictions de vie privée réellement appliquées."""
+def test_sdk_levels_are_read(apk):
+    """A rising min_sdk drops old devices; target_sdk decides which privacy restrictions apply."""
     assert apk.min_sdk == 8
     assert apk.target_sdk == 25
 
 
-def test_poids_total_est_celui_du_fichier(apk):
-    """Ce que l'utilisateur télécharge, en-têtes d'archive compris — pas la somme des
-    entrées, qui ne fait pas le compte."""
+def test_total_size_is_the_file_size(apk):
+    """What the user downloads, archive headers included, not the sum of the entries."""
     assert apk.total_bytes == APK.stat().st_size == 45943
 
 
-def test_poids_par_nature(apk):
+def test_size_is_split_by_kind(apk):
     assert apk.dex_bytes > 0
     assert apk.res_bytes > 0
     assert apk.assets_bytes == 0
@@ -60,72 +57,67 @@ def test_poids_par_nature(apk):
     assert apk.dex_bytes + apk.res_bytes < apk.total_bytes
 
 
-def test_inventaire_dex(apk):
+def test_dex_methods_and_classes_are_counted(apk):
     assert apk.dex_method_count == 185
     assert len(apk.class_names) == 23
     assert "android.content.pm.IPackageDeleteObserver" in apk.class_names
 
 
-def test_classes_en_notation_pointee(apk):
-    """Lcom/foo/Bar; -> com.foo.Bar : la forme sur laquelle portent les signatures."""
+def test_class_names_use_dotted_notation(apk):
     assert all("/" not in name and not name.endswith(";") for name in apk.class_names)
 
 
-def test_empreinte_du_binaire_analyse(apk):
-    """Rend l'étude reproductible par un tiers sans redistribuer l'APK."""
+def test_the_analyzed_binary_is_hashed(apk):
+    """Lets a third party reproduce the study without us redistributing the APK."""
     assert apk.apk_sha256 == \
         "1008525a17b4f6a93ac690f9c50dcb675b6bebf53d2879dbc98ba65a1cb2e28d"
 
 
-def test_analyseur_identifie(apk):
-    """Un écart entre deux snapshots peut venir de l'analyseur et non de l'application."""
+def test_the_analyzer_is_identified(apk):
+    """A gap between two snapshots may come from the analyzer, not the app."""
     assert apk.analyzer_version.startswith("androguard ")
 
 
 # ---------------------------------------------------------------------- snapshot
 
-def test_snapshot_apk_static_porte_le_poids_et_le_catalogue(apk):
-    snap, refus = analyze.snapshot_for(ENTRY, apk, [1], {1: "Teemo"},
+def test_an_apk_static_snapshot_carries_size_and_catalog(apk):
+    snap, refusal = analyze.snapshot_for(ENTRY, apk, [1], {1: "Teemo"},
                                        "2026-09-09/430/sha256:abc123abc123",
                                        "2026-09-09T10:00:00+00:00")
-    assert refus is None
+    assert refusal is None
     assert snap.source == "apk-static"
     assert snap.acquisition == "manual"
     assert snap.size_scope == "single-apk"
     assert snap.total_bytes == 45943
-    # Renseigné, contrairement aux sources Exodus : c'est ce qui rendra les deltas de
-    # pisteurs exploitables entre deux analyses statiques.
+    # Set, unlike with Exodus sources: that makes tracker deltas between analyses usable.
     assert snap.catalog_version == "2026-09-09/430/sha256:abc123abc123"
     assert snap.trackers == [{"id": 1, "name": "Teemo"}]
 
 
-def test_snapshot_refuse_un_manifeste_qui_n_est_pas_celui_du_corpus(apk):
-    """Un APK déposé dans le mauvais dossier mélangerait deux applications dans une
-    série ; ici c'est un humain qui a choisi le fichier, il n'y a pas d'autre garde-fou."""
-    autre = CorpusEntry(slug="carrefour", handle="com.carrefour.fid.android",
+def test_a_manifest_that_does_not_match_the_corpus_is_refused(apk):
+    """A misplaced APK would mix two apps in one series."""
+    other = CorpusEntry(slug="carrefour", handle="com.carrefour.fid.android",
                         app_name="Carrefour")
-    snap, refus = analyze.snapshot_for(autre, apk, [], {},
+    snap, refusal = analyze.snapshot_for(other, apk, [], {},
                                        "v", "2026-09-09T10:00:00+00:00")
     assert snap is None
-    assert HANDLE in refus
+    assert HANDLE in refusal
 
 
-def test_absence_de_pisteur_est_marquee(apk):
+def test_an_empty_tracker_list_is_flagged(apk):
     snap, _ = analyze.snapshot_for(ENTRY, apk, [], {}, "v", "2026-09-09T10:00:00+00:00")
     assert "empty_trackers" in snap.quality_flags
 
 
-def test_multi_abi_est_marque(apk):
-    """Quatre ABI livrées à un appareil qui n'en utilise qu'une : du poids inutile par
-    construction, indépendamment de la croissance de l'application."""
-    apk.native_abis = ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"]
-    snap, _ = analyze.snapshot_for(ENTRY, apk, [1], {}, "v", "2026-09-09T10:00:00+00:00")
+def test_several_abis_are_flagged(apk):
+    """A device uses one ABI: the other three are dead weight."""
+    multi_abi = replace(apk, native_abis=["arm64-v8a", "armeabi-v7a", "x86", "x86_64"])
+    snap, _ = analyze.snapshot_for(ENTRY, multi_abi, [1], {}, "v", "2026-09-09T10:00:00+00:00")
     assert "multi_abi" in snap.quality_flags
-    apk.native_abis = []
 
 
-def test_poids_par_nature_lu_de_l_archive_seule():
-    """sizes() n'a besoin ni d'androguard ni du manifeste : c'est de la lecture de zip."""
+def test_sizes_are_read_from_the_archive_alone():
+    """sizes() needs neither androguard nor the manifest."""
     buckets, native_by_abi = analyze.sizes(APK)
     assert buckets["dex_bytes"] > 0
     assert native_by_abi == {}
@@ -148,14 +140,13 @@ def test_a_single_apk_is_one_base_part(apk):
     assert apk.native_bytes_by_abi == {}
 
 
-def test_l_apk_de_fixture_ne_porte_aucun_identifiant_de_compte(apk):
-    """Une extension F-Droid n'embarque ni SDK ni compte : la sortie doit être vide, et
-    non « quelques faux identifiants » tirés de ses deux ressources."""
+def test_the_fixture_apk_has_no_account_credentials(apk):
+    """This app has no SDK and no account: anything found would be a false positive."""
     assert apk.credentials == []
 
 
-class FauxResources:
-    """Les ressources d'un APK, au format rendu par androguard : du XML décompilé."""
+class FakeResources:
+    """An APK's resources as androguard renders them: decompiled XML."""
 
     def __init__(self, strings: dict[str, str]):
         self._xml = ("<resources>" + "".join(
@@ -169,13 +160,11 @@ class FauxResources:
         return self._xml
 
 
-class FauxApk:
-    """Un APK réduit à ce que lit `credential_pairs` : un manifeste et des ressources.
+class FakeApk:
+    """An APK reduced to what `credential_pairs` reads: a manifest and resources.
 
-    L'APK de fixture ne peut pas servir ici : injecter une `meta-data` ou une ressource
-    demanderait de recompiler un manifeste binaire et un `resources.arsc`, ce qu'aucun
-    outil du projet ne sait faire. Le vrai binaire valide l'absence de faux positif, ce
-    double valide la lecture des deux origines.
+    The fixture APK cannot carry injected values: that would require recompiling its binary
+    manifest and `resources.arsc`.
     """
 
     def __init__(self, metas: dict[str, str], strings: dict[str, str]):
@@ -185,7 +174,7 @@ class FauxApk:
         for name, value in metas.items():
             ElementTree.SubElement(application, "meta-data",
                                    {ns + "name": name, ns + "value": value})
-        self._resources = FauxResources(strings)
+        self._resources = FakeResources(strings)
 
     def get_android_manifest_xml(self):
         return self._manifest
@@ -194,34 +183,34 @@ class FauxApk:
         return self._resources
 
 
-def test_les_deux_origines_sont_lues():
-    """Le manifeste porte ce qu'un SDK lit au démarrage, les ressources ce que
-    `google-services.json` y a déversé au build. Il faut les deux."""
-    faux = FauxApk({"com.google.android.geo.API_KEY": "AIzaSy" + "m" * 33},
-                   {"project_id": "mon-projet-firebase", "app_name": "Ma Boutique"})
-    pairs = analyze.credential_pairs(faux)
+def test_credentials_are_read_from_both_origins():
+    """The manifest holds what SDKs read at startup, the resources what
+    `google-services.json` put there at build time.
+    """
+    fake = FakeApk({"com.google.android.geo.API_KEY": "AIzaSy" + "m" * 33},
+                   {"project_id": "my-firebase-project", "app_name": "My Shop"})
+    pairs = analyze.credential_pairs(fake)
     assert ("manifest-meta-data", "com.google.android.geo.API_KEY",
             "AIzaSy" + "m" * 33) in pairs
-    assert ("resource-string", "project_id", "mon-projet-firebase") in pairs
+    assert ("resource-string", "project_id", "my-firebase-project") in pairs
 
     found = {f["id"]: f for f in keys.scan(pairs)}
     assert set(found) == {"google-maps", "firebase-project"}
     assert "value" not in found["google-maps"]
-    assert found["firebase-project"]["value"] == "mon-projet-firebase"
+    assert found["firebase-project"]["value"] == "my-firebase-project"
 
 
-def test_un_manifeste_illisible_n_emporte_pas_l_analyse():
-    """Le manifeste d'un tiers est de la donnée compilée par un outil qu'on ne contrôle
-    pas — son échec ne doit pas coûter les poids et les permissions déjà lus."""
+def test_an_unreadable_manifest_does_not_fail_the_analysis():
+    """Failing to decode third-party data must not cost the sizes and permissions already read."""
 
-    class Casse:
+    class BrokenApk:
         def get_android_manifest_xml(self):
-            raise ValueError("manifeste illisible")
+            raise ValueError("unreadable manifest")
 
         def get_android_resources(self):
-            raise ValueError("resources.arsc illisible")
+            raise ValueError("unreadable resources.arsc")
 
-    assert analyze.credential_pairs(Casse()) == []
+    assert analyze.credential_pairs(BrokenApk()) == []
 
 
 # ------------------------------------------------------------- reference size

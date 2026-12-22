@@ -73,8 +73,6 @@ uv run apklab corpus seed --write
 
 Commands chain: `uv run apklab backfill-git --app carrefour | uv run apklab store ingest --write`.
 
-CLI output is in French: the people running it are.
-
 ## SDK keys
 
 A tracker tells *which* SDK is embedded; an account identifier tells *which account*
@@ -84,7 +82,7 @@ to prove presence and see rotation between versions, not enough to use the key.
 
 ## Contributing
 
-Conventions are in `CONTRIBUTING.md`: English code, short comments that say *why*, one test
+Conventions are in `CONTRIBUTING.md`: English throughout, short comments that say *why*, one test
 per behaviour, external binaries and network injected and never touched by the suite.
 
 ## Licence

@@ -1,4 +1,4 @@
-"""Modèle de snapshot — une ligne JSONL dans snapshots/<handle>.jsonl."""
+"""Snapshot model: one JSONL line in snapshots/<handle>.jsonl."""
 
 from __future__ import annotations
 
@@ -10,20 +10,18 @@ SOURCES = ("apk-static", "exodus-web", "exodus-git")
 ACQUISITIONS = ("apkpure", "google-play", "manual")
 SIZE_SCOPES = ("single-apk", "merged-xapk", "base-only")
 
-# Séparateur de champ dans la charge d'empreinte. Un octet non imprimable, absent des
-# noms de permission comme des versions : deux découpages différents ne peuvent pas
-# produire la même charge.
+# Non-printable, so never found in a version or permission name: two different splits
+# cannot yield the same payload.
 _SEP = "\x1f"
 
 
 def fingerprint(version_name: str | None,
                 permissions: list[str],
                 trackers: list[dict[str, Any]]) -> str:
-    """sha256(version_name + permissions + trackers), ordre-indépendant.
+    """Order-independent sha256 of version_name + permissions + trackers.
 
-    version_name entre dans l'empreinte : une nouvelle version au même jeu de
-    permissions produit quand même un snapshot, sans quoi la série de poids serait
-    trouée. Le tri rend l'empreinte insensible à l'ordre de sérialisation de la source.
+    The version is included so that a new version with the same permissions still produces a
+    snapshot; otherwise the size series would have gaps.
     """
     perms = "\n".join(sorted(permissions))
     trks = ",".join(str(t["id"]) for t in sorted(trackers, key=lambda t: t["id"]))
@@ -33,7 +31,7 @@ def fingerprint(version_name: str | None,
 
 @dataclass
 class Snapshot:
-    # identité
+    # identity
     handle: str
     slug: str
     app_name: str
@@ -46,7 +44,7 @@ class Snapshot:
     analyzer: str | None = None
     analyzer_version: str | None = None
     catalog_version: str | None = None
-    # temps
+    # time
     observed_at: str = ""
     previous_observed_at: str | None = None
     report_date: str | None = None
@@ -54,7 +52,7 @@ class Snapshot:
     # privacy
     permissions: list[str] = field(default_factory=list)
     trackers: list[dict[str, Any]] = field(default_factory=list)
-    # éco
+    # size
     size_scope: str | None = None
     total_bytes: int | None = None
     dex_bytes: int | None = None
@@ -68,14 +66,14 @@ class Snapshot:
     dex_method_count: int | None = None
     min_sdk: int | None = None
     target_sdk: int | None = None
-    # empreinte et qualité
+    # fingerprint and quality
     fingerprint: str = ""
     quality_flags: list[str] = field(default_factory=list)
     provenance_ref: str | None = None
 
     def __post_init__(self) -> None:
         if self.source not in SOURCES:
-            raise ValueError(f"source inconnue : {self.source!r}")
+            raise ValueError(f"unknown source: {self.source!r}")
         if not self.fingerprint:
             self.fingerprint = fingerprint(self.version_name, self.permissions, self.trackers)
 

@@ -1,17 +1,14 @@
-"""Le classement des hôtes : ce qui est un endpoint, et tout ce qui n'en est pas un.
+"""Host classification: what is an endpoint, and everything that is not.
 
-Le piège de cet étage est symétrique de celui de `evidence` : là-bas un nom de package
-passait pour un domaine, ici un domaine réel passe pour un endpoint. `schemas.android.com`
-existe, se résout, et n'est jamais contacté ; le publier ferait dire au dataset une
-chose fausse sur l'application.
+`schemas.android.com` exists and resolves but is never contacted; publishing it would make
+the dataset say something false about the app.
 """
 
 from pathlib import Path
 
 from apklab import endpoints
 
-# La vraie table du dépôt : ces trois tests portent sur son contenu autant que sur le
-# moteur, et une table de fixture ne dirait rien de ce qui est réellement classé.
+# The repository's real table: some tests check its content as well as the engine.
 HOST_CLASSES = Path(__file__).resolve().parents[1] / "signatures" / "host-classes.txt"
 
 
@@ -19,164 +16,161 @@ def table(*lines: str) -> dict[str, str]:
     return {host: cls for cls, host in (line.split() for line in lines)}
 
 
-def test_un_hote_ordinaire_est_un_endpoint():
+def test_an_ordinary_host_is_an_endpoint():
     assert endpoints.classify("api.adjust.com") == "endpoint"
 
 
-def test_un_label_unique_n_est_pas_un_hote():
-    """`gdpr`, `ssrv`, `graph` : des bases d'URL concaténées dans le code d'un SDK."""
+def test_a_single_label_is_not_a_host():
+    """`gdpr`, `ssrv`, `graph`: URL bases that an SDK concatenates in its code."""
     assert endpoints.classify("gdpr") == "invalid"
     assert endpoints.classify("") == "invalid"
 
 
-def test_un_tld_inconnu_est_refuse():
+def test_an_unknown_tld_is_refused():
     assert endpoints.classify("iamcache.braze") == "invalid"
     assert endpoints.classify("toto.png") == "invalid"
 
 
-def test_une_ip_n_est_pas_un_hote():
-    """`10.0.2.2` est le loopback de l'émulateur, présent dans deux applications."""
+def test_an_ip_address_is_not_a_host():
+    """`10.0.2.2` is the emulator's loopback address."""
     assert endpoints.classify("10.0.2.2") == "invalid"
 
 
-def test_un_suffixe_public_nu_est_refuse():
-    """`www.blablacar.co.uk` est un hôte, `co.uk` seul n'en est pas un."""
+def test_a_bare_public_suffix_is_refused():
+    """`www.blablacar.co.uk` is a host, bare `co.uk` is not."""
     assert endpoints.classify("co.uk") == "invalid"
     assert endpoints.classify("www.blablacar.co.uk") == "endpoint"
 
 
-def test_un_condensat_est_refuse():
-    """Mesurés : un md5 nu, et deux identifiants clients OAuth de Google."""
+def test_a_digest_is_refused():
+    """A bare MD5, and a Google OAuth client id."""
     assert endpoints.classify("73b4a5a485454c8bb2b91075f3baa531") == "invalid"
     assert endpoints.classify(
         "123456789012-abcdefghijklmnopqrstuvwx01234567.apps.googleusercontent.com"
     ) == "invalid"
 
 
-def test_un_tld_faible_est_du_code_par_defaut():
-    """`user.id` et `dispatchers.io` ont la forme d'un domaine et n'en sont pas."""
+def test_a_weak_tld_is_code_by_default():
+    """`user.id` and `dispatchers.io` look like domains but are not."""
     assert endpoints.classify("user.id") == "code"
     assert endpoints.classify("dispatchers.io") == "code"
 
 
-def test_un_endpoint_sous_tld_faible_se_declare():
-    """Sans la déclaration, Adjust et Screeb sortiraient du dataset."""
+def test_an_endpoint_under_a_weak_tld_can_be_declared():
+    """Without the declaration, Adjust and Screeb would drop out of the dataset."""
     declared = table("endpoint adj.st", "endpoint .screeb.app")
     assert endpoints.classify("adj.st", declared) == "endpoint"
     assert endpoints.classify("t.screeb.app", declared) == "endpoint"
 
 
-def test_un_gabarit_d_exemple_est_reconnu_sur_son_label():
-    """Le label entier, jamais la sous-chaîne : `api.facetec.com` contient `test`."""
+def test_an_example_template_is_recognised_by_its_label():
+    """The label is compared as a whole, never as a substring."""
     assert endpoints.classify("www.example.com") == "placeholder"
     assert endpoints.classify("api.facetec.com") == "endpoint"
 
 
-def test_l_hote_exact_gagne_sur_le_suffixe():
+def test_an_exact_host_beats_a_suffix():
     declared = table("doc .example.org", "endpoint api.example.org")
     assert endpoints.classify("www.example.org", declared) == "doc"
     assert endpoints.classify("api.example.org", declared) == "endpoint"
 
 
-def test_la_structure_gagne_sur_la_table():
-    """Aucune curation ne doit pouvoir déclarer endpoint ce qui n'est pas un hôte."""
+def test_structure_beats_the_table():
+    """No table entry may turn a non-host into an endpoint."""
     assert endpoints.classify("gdpr", table("endpoint gdpr")) == "invalid"
 
 
-def test_la_table_se_lit_avec_ses_commentaires(tmp_path: Path):
+def test_the_table_is_read_with_its_comments(tmp_path: Path):
     path = tmp_path / "host-classes.txt"
-    path.write_text("# un commentaire\ndoc .w3.org\nendpoint adj.st  # inline\n"
-                    "classe-inconnue foo.com\nligne cassée ici encore\n\n", "utf-8")
+    path.write_text("# a comment\ndoc .w3.org\nendpoint adj.st  # inline\n"
+                    "unknown-class foo.com\nbroken line right here\n\n", "utf-8")
     assert endpoints.load_classes(path) == {".w3.org": "doc", "adj.st": "endpoint"}
 
 
-def test_une_table_absente_ne_casse_rien(tmp_path: Path):
-    assert endpoints.load_classes(tmp_path / "rien.txt") == {}
+def test_a_missing_table_breaks_nothing(tmp_path: Path):
+    assert endpoints.load_classes(tmp_path / "missing.txt") == {}
 
 
-def test_le_proprietaire_se_lit_sur_la_marque_du_domaine():
-    """Un SDK nomme ses classes d'après son domaine, à l'envers."""
+def test_the_owner_is_read_from_the_domains_brand():
+    """An SDK names its classes after its domain, reversed."""
     packages = ["com.braze.push", "com.adjust.sdk", "kotlinx.coroutines"]
     assert endpoints.owners("sdk.iad-01.braze.com", packages) == ["com.braze.push"]
 
 
-def test_la_marque_est_le_label_du_domaine_pas_le_sous_domaine():
-    """`b.applovin.com` appartient à AppLovin, pas au package `b` — la leçon de
-    `candidates`, où le package `b` héritait de cet endpoint sur une lettre commune."""
+def test_the_brand_is_the_domains_label_not_the_subdomain():
+    """`b.applovin.com` belongs to AppLovin, not to package `b`."""
     assert endpoints.owners("b.applovin.com", ["b.applovin", "com.b"]) == ["b.applovin"]
 
 
-def test_une_marque_trop_courte_ne_correle_rien():
+def test_a_brand_too_short_correlates_with_nothing():
     assert endpoints.owners("t.me", ["com.t.sdk"]) == []
 
 
-def test_l_agregat_compte_les_applications_et_pas_les_preuves():
+def test_the_aggregate_counts_apps_not_evidence():
     docs = [
-        {"handle": "com.a", "domains": ["api.tiers.com"],
-         "packages": [{"package": "com.tiers.sdk", "classes": 3}]},
-        {"handle": "com.b", "domains": ["api.tiers.com", "user.id"], "packages": []},
+        {"handle": "com.a", "domains": ["api.vendor.com"],
+         "packages": [{"package": "com.vendor.sdk", "classes": 3}]},
+        {"handle": "com.b", "domains": ["api.vendor.com", "user.id"], "packages": []},
     ]
     found = endpoints.collect(docs)
     assert [(h["host"], h["app_count"], h["class"]) for h in found] == [
-        ("api.tiers.com", 2, "endpoint"), ("user.id", 1, "code")]
-    assert found[0]["owner_packages"] == ["com.tiers.sdk"]
+        ("api.vendor.com", 2, "endpoint"), ("user.id", 1, "code")]
+    assert found[0]["owner_packages"] == ["com.vendor.sdk"]
 
 
-def test_un_hote_de_la_marque_du_paquet_est_premier_parti():
+def test_a_host_bearing_the_packages_brand_is_first_party():
     docs = [{"handle": "fr.vinted", "domains": ["static-assets.vinted.com",
-                                                "api.tiers.com"], "packages": []}]
+                                                "api.vendor.com"], "packages": []}]
     found = {h["host"]: h for h in endpoints.collect(docs)}
     assert found["static-assets.vinted.com"]["first_party"] is True
-    assert found["api.tiers.com"]["first_party"] is False
-    assert [h["host"] for h in endpoints.third_party(found.values())] == ["api.tiers.com"]
+    assert found["api.vendor.com"]["first_party"] is False
+    assert [h["host"] for h in endpoints.third_party(found.values())] == ["api.vendor.com"]
 
 
-def test_une_marque_qui_differe_du_paquet_n_est_pas_devinee():
-    """Comuto publie `com.comuto` et contacte `www.blablacar.fr` : deviner la parenté
-    marquerait un jour premier parti l'endpoint d'un tiers homonyme."""
+def test_a_brand_that_differs_from_the_package_is_not_guessed():
+    """Guessing that `www.blablacar.fr` belongs to `com.comuto` would one day mark a third
+    party's endpoint as the app's own."""
     docs = [{"handle": "com.comuto", "domains": ["www.blablacar.fr"], "packages": []}]
     assert endpoints.collect(docs)[0]["first_party"] is False
 
 
-def test_le_bilan_par_classe_couvre_toutes_les_classes():
-    docs = [{"handle": "com.a", "domains": ["api.tiers.com", "user.id"], "packages": []}]
+def test_the_count_covers_every_class():
+    docs = [{"handle": "com.a", "domains": ["api.vendor.com", "user.id"], "packages": []}]
     assert endpoints.counts(endpoints.collect(docs)) == {
         "endpoint": 1, "doc": 0, "placeholder": 0, "code": 1, "invalid": 0, "infra": 0}
 
 
-def test_un_serveur_de_temps_n_est_pas_un_destinataire():
-    """`pool.ntp.org` passe les règles structurelles — c'est un vrai domaine — et
-    apparaissait 40 fois sur le corpus. « Cette application parle à huit serveurs
-    tiers » là où le fait est « elle lit l'heure »."""
+def test_a_time_server_is_not_a_recipient():
+    """`pool.ntp.org` is a real domain, but an app only reads the time from it."""
     table = endpoints.load_classes(HOST_CLASSES)
     assert endpoints.classify("0.pool.ntp.org", table) == "infra"
     assert endpoints.classify("2.datadog.pool.ntp.org", table) == "infra"
 
 
-def test_un_hote_virtuel_de_webview_n_est_pas_contacte():
-    """`appassets.androidplatform.net` sert des fichiers embarqués dans l'APK :
-    WebViewAssetLoader s'en sert comme origine, aucune requête ne part."""
+def test_a_webview_virtual_host_is_not_contacted():
+    """WebViewAssetLoader uses `appassets.androidplatform.net` as the origin for files
+    bundled in the APK: no request is sent."""
     table = endpoints.load_classes(HOST_CLASSES)
     assert endpoints.classify("appassets.androidplatform.net", table) == "infra"
 
 
-def test_la_classe_infra_ne_traverse_pas_vers_le_site():
-    hosts = [{"host": "api.tiers.com", "class": "endpoint", "first_party": False},
+def test_the_infra_class_never_reaches_the_site():
+    hosts = [{"host": "api.vendor.com", "class": "endpoint", "first_party": False},
              {"host": "0.pool.ntp.org", "class": "infra", "first_party": False}]
-    assert [h["host"] for h in endpoints.third_party(hosts)] == ["api.tiers.com"]
+    assert [h["host"] for h in endpoints.third_party(hosts)] == ["api.vendor.com"]
 
 
-def test_la_marque_doit_ouvrir_le_package():
-    """`play.google.com` se voyait attribuer `co.reachfive.identity.sdk.google`, un
-    module d'intégration qui nomme Google sans lui appartenir."""
+def test_the_brand_must_open_the_package():
+    """`co.reachfive.identity.sdk.google` is an integration module that names Google
+    without belonging to it."""
     packages = ["co.reachfive.identity.sdk.google", "com.google.android.gms.auth"]
     assert endpoints.owners("play.google.com", packages) == [
         "com.google.android.gms.auth"]
 
 
-def test_le_compte_de_proprietaires_ne_s_arrete_pas_a_la_liste():
-    """Une marque partagée par trente packages n'est attribuable à aucun ; lire
-    `len(owner_packages)` annoncerait cinq et laisserait croire à une attribution."""
+def test_the_owner_count_does_not_stop_at_the_list():
+    """A brand shared by many packages cannot be attributed to one; `len(owner_packages)`
+    would say five and hide that."""
     docs = [{"handle": "com.a", "domains": ["play.google.com"],
              "packages": [{"package": f"com.google.p{n}", "classes": 3}
                           for n in range(9)]}]

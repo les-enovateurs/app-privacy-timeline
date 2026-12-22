@@ -1,8 +1,7 @@
-"""Moteur de diff. Quatre règles, cf. docs/design.md § Moteur de diff.
+"""Diff engine: changes between consecutive snapshots, under four rules (see the comments).
 
-C'est ici que se joue la crédibilité des études : un delta mal attribué et le dataset
-n'est plus opposable. D'où le parti pris — chaque delta porte de quoi être refusé par
-son consommateur, plutôt que d'être silencieusement supprimé ici.
+A delta that cannot be trusted is never dropped here: it carries flags that let its
+consumer refuse it.
 """
 
 from __future__ import annotations
@@ -21,10 +20,7 @@ def _version_tuple(value: str | None) -> tuple[int, ...] | None:
 
 
 def _sort_key(snap: dict) -> tuple:
-    """Tri temporel, jamais alphabétique : les observed_at ne portent pas tous le même
-    fuseau — heure du committeur pour exodus-git, UTC pour exodus-web — et
-    2026-03-01T01:00+02:00 suit 2026-02-28T23:30+00:00 dans l'ordre des chaînes alors
-    qu'il le précède dans le temps : il vaut 23:00 UTC."""
+    """By instant, not by string: `observed_at` values carry different UTC offsets."""
     return (datetime.fromisoformat(snap["observed_at"]), snap.get("report_date") or "")
 
 
@@ -50,88 +46,86 @@ def misses_splits(snap: dict) -> bool:
     return snap.get("size_scope") == "base-only"
 
 
+def _tracker_flags(prev: dict, cur: dict) -> list[str]:
+    """Rule 2: trackers compare only under the same catalog, and null means unknown."""
+    flags: list[str] = []
+    prev_cat, cur_cat = prev.get("catalog_version"), cur.get("catalog_version")
+    if prev_cat is None or cur_cat is None:
+        flags.append("catalog_unknown")
+    elif prev_cat != cur_cat:
+        flags.append("analyzer_shift")
+    if misses_splits(prev) != misses_splits(cur):
+        flags.append("partial_binary")
+    return flags
+
+
+def _size_flags(prev: dict, cur: dict, regressed: bool) -> list[str]:
+    # Repeated from `series_flags` so a consumer reading only this block cannot take a
+    # rollback for a size reduction.
+    flags = ["version_regressed"] if regressed else []
+    # Same scope isn't same binary: APKPure picks the ABI and density splits per pass.
+    prev_abis, cur_abis = prev.get("native_abis"), cur.get("native_abis")
+    if prev_abis is None or cur_abis is None:
+        flags.append("abi_unknown")
+    elif set(prev_abis) != set(cur_abis):
+        flags.append("abi_changed")
+    prev_parts, cur_parts = prev.get("size_parts"), cur.get("size_parts")
+    if (prev_parts is None) != (cur_parts is None):
+        flags.append("density_unknown")
+    elif prev_parts is not None and _densities(prev_parts) != _densities(cur_parts):
+        flags.append("density_changed")
+    return flags
+
+
+def _size_delta(prev: dict, cur: dict, regressed: bool) -> dict | None:
+    """Rule 4: sizes compare only between two static analyses of the same scope."""
+    if not (prev["source"] == cur["source"] == "apk-static"
+            and prev.get("size_scope") is not None
+            and prev.get("size_scope") == cur.get("size_scope")):
+        return None
+    flags = _size_flags(prev, cur, regressed)
+    size = {"size_scope": cur["size_scope"], "flags": flags, "exploitable": not flags}
+    for key in ("total_bytes", "dex_bytes", "res_bytes", "assets_bytes", "native_bytes"):
+        size[f"{key}_delta"] = (cur.get(key) or 0) - (prev.get(key) or 0)
+    if prev.get("size_parts") is not None or cur.get("size_parts") is not None:
+        size["reference"] = _reference_delta(prev, cur, regressed)
+    return size
+
+
+def _series_flags(prev: dict, cur: dict, regressed: bool) -> list[str]:
+    flags = ["version_regressed"] if regressed else []
+    if cur.get("previous_observed_at") not in (None, prev["observed_at"]):
+        flags.append("chain_broken")
+    if prev["source"] != cur["source"]:
+        flags.append("source_changed")
+    elif prev.get("acquisition") != cur.get("acquisition"):
+        # Same source, other binary supplier: a size change may not be a fact about the app.
+        # `elif` because `acquisition` moves with almost every source change.
+        flags.append("acquisition_changed")
+    return flags
+
+
 def build_delta(prev: dict, cur: dict) -> dict:
     prev_perms, cur_perms = set(prev["permissions"]), set(cur["permissions"])
-    prev_trk = {t["id"]: t.get("name") for t in prev["trackers"]}
-    cur_trk = {t["id"]: t.get("name") for t in cur["trackers"]}
+    prev_trackers = {t["id"]: t.get("name") for t in prev["trackers"]}
+    cur_trackers = {t["id"]: t.get("name") for t in cur["trackers"]}
 
     perms_added = sorted(cur_perms - prev_perms)
     perms_removed = sorted(prev_perms - cur_perms)
-    trk_added = sorted(set(cur_trk) - set(prev_trk))
-    trk_removed = sorted(set(prev_trk) - set(cur_trk))
+    trackers_added = sorted(set(cur_trackers) - set(prev_trackers))
+    trackers_removed = sorted(set(prev_trackers) - set(cur_trackers))
 
-    # Règle 2 : un delta de trackers ne dit quelque chose sur l'application que si les
-    # deux côtés ont été mesurés avec le même catalogue. Null vaut inconnu, pas identique.
-    tracker_flags: list[str] = []
-    prev_cat, cur_cat = prev.get("catalog_version"), cur.get("catalog_version")
-    if prev_cat is None or cur_cat is None:
-        tracker_flags.append("catalog_unknown")
-    elif prev_cat != cur_cat:
-        tracker_flags.append("analyzer_shift")
-    if misses_splits(prev) != misses_splits(cur):
-        tracker_flags.append("partial_binary")
+    prev_version = _version_tuple(prev["version_name"])
+    cur_version = _version_tuple(cur["version_name"])
+    regressed = bool(prev_version and cur_version and cur_version < prev_version)
 
-    # Règle 4 : le poids n'est comparable qu'entre deux analyses statiques du même
-    # périmètre. Un XAPK fusionné contre un APK unique donnerait un écart de source
-    # présenté comme un écart d'application.
-    prev_v, cur_v = _version_tuple(prev["version_name"]), _version_tuple(cur["version_name"])
-    regressed = bool(prev_v and cur_v and cur_v < prev_v)
-
-    size = None
-    if (prev["source"] == cur["source"] == "apk-static"
-            and prev.get("size_scope") is not None
-            and prev.get("size_scope") == cur.get("size_scope")):
-        # Un poids qui « baisse » parce que la source a servi une version antérieure
-        # n'est pas un gain d'éco-conception, c'est un retour en arrière. Le bloc le
-        # déclare lui-même, comme le bloc trackers déclare `catalog_unknown` : un
-        # consommateur qui ne lit que la valeur ne doit pas pouvoir la prendre pour
-        # bonne. `version_regressed` reste aussi dans `series_flags` — il concerne la
-        # série entière — mais le lire là supposait de savoir qu'il faut aller l'y
-        # chercher, et c'est exactement ce qui produit un graphe faux.
-        size_flags = ["version_regressed"] if regressed else []
-        # Same scope isn't same binary: APKPure picks the ABI splits per pass, and a
-        # merged XAPK loses 87 MB going from arm64+x86+x86_64 to armeabi-v7a alone.
-        prev_abis, cur_abis = prev.get("native_abis"), cur.get("native_abis")
-        if prev_abis is None or cur_abis is None:
-            size_flags.append("abi_unknown")
-        elif set(prev_abis) != set(cur_abis):
-            size_flags.append("abi_changed")
-        # Density splits move with ABI splits; the global block can't compare across them.
-        prev_parts, cur_parts = prev.get("size_parts"), cur.get("size_parts")
-        if (prev_parts is None) != (cur_parts is None):
-            size_flags.append("density_unknown")
-        elif prev_parts is not None and _densities(prev_parts) != _densities(cur_parts):
-            size_flags.append("density_changed")
-        size ={"size_scope": cur["size_scope"], "flags": size_flags,
-                "exploitable": not size_flags}
-        for key in ("total_bytes", "dex_bytes", "res_bytes", "assets_bytes", "native_bytes"):
-            size[f"{key}_delta"] = (cur.get(key) or 0) - (prev.get(key) or 0)
-        if prev_parts is not None or cur_parts is not None:
-            size["reference"] = _reference_delta(prev, cur, regressed)
-
-    series_flags: list[str] = []
-    if regressed:
-        series_flags.append("version_regressed")
-    if cur.get("previous_observed_at") not in (None, prev["observed_at"]):
-        series_flags.append("chain_broken")
-    if prev["source"] != cur["source"]:
-        series_flags.append("source_changed")
-    elif prev.get("acquisition") != cur.get("acquisition"):
-        # Same source, different binary supplier — `source_changed` misses it, since
-        # `source` is `apk-static` on both sides of an APKPure → Google Play switch. The
-        # bases are byte-identical so permissions and trackers stay usable and this flag
-        # gates nothing; it's here so a size or class-count comparison isn't read as a
-        # fact about the app.
-        #
-        # `elif`, not `if`: `acquisition` moves with almost every source change, and
-        # flagging both would just add noise to backfill deltas.
-        series_flags.append("acquisition_changed")
+    tracker_flags = _tracker_flags(prev, cur)
+    size = _size_delta(prev, cur, regressed)
 
     return {
         "handle": cur["handle"],
         "slug": cur["slug"],
-        # Règle 1 : une fenêtre, jamais une date. Les runs sont manuels et irréguliers ;
-        # affirmer un jour précis serait une invention.
+        # Rule 1: a window, never a date. Runs are irregular; an exact day would be made up.
         "window": {"from": prev["observed_at"], "to": cur["observed_at"]},
         "from_version": prev["version_name"],
         "to_version": cur["version_name"],
@@ -139,18 +133,18 @@ def build_delta(prev: dict, cur: dict) -> dict:
         "to_source": cur["source"],
         "from_report_date": prev.get("report_date"),
         "to_report_date": cur.get("report_date"),
-        # Règle 3 : lues du manifeste et non d'un catalogue, donc exploitables même à
-        # travers un changement de source. C'est ce qui sauve les diffs du backfill.
+        # Rule 3: read from the manifest, not a catalog, so usable across a source change.
         "permissions": {"added": perms_added, "removed": perms_removed, "exploitable": True},
         "trackers": {
-            "added": [{"id": i, "name": cur_trk[i]} for i in trk_added],
-            "removed": [{"id": i, "name": prev_trk[i]} for i in trk_removed],
+            "added": [{"id": i, "name": cur_trackers[i]} for i in trackers_added],
+            "removed": [{"id": i, "name": prev_trackers[i]} for i in trackers_removed],
             "flags": tracker_flags,
             "exploitable": not tracker_flags,
         },
         "size": size,
-        "series_flags": series_flags,
-        "has_change": bool(perms_added or perms_removed or trk_added or trk_removed or size),
+        "series_flags": _series_flags(prev, cur, regressed),
+        "has_change": bool(perms_added or perms_removed
+                           or trackers_added or trackers_removed or size),
     }
 
 
@@ -161,6 +155,6 @@ def series(root: Path, handle: str, retractions: signatures.Retractions) -> list
 
 def deltas_for(root: Path, handle: str,
                retractions: signatures.Retractions | None = None) -> list[dict]:
-    """Deltas entre snapshots consécutifs d'une série, du plus ancien au plus récent."""
+    """Deltas between consecutive snapshots of a series, oldest first."""
     points = series(root, handle, retractions or {})
     return [build_delta(a, b) for a, b in zip(points, points[1:])]

@@ -1,8 +1,7 @@
-"""La commande backfill-exodus de bout en bout, sans réseau.
+"""The backfill-exodus command end to end, without network.
 
-Le client HTTP est remplacé par un faux qui sert des pages réelles retouchées. Ce qui est
-vérifié ici n'est pas le parsing — test_backfill_exodus s'en charge — mais l'orchestration :
-pagination, dédup, cache, écriture, et surtout le fait qu'un second run ne redemande rien.
+A fake HTTP client serves edited copies of a real page. Parsing is covered by
+test_backfill_exodus; this checks pagination, deduplication, caching and writing.
 """
 
 import json
@@ -19,7 +18,7 @@ DETAIL = (FIXTURES / "report_775051.html").read_text("utf-8")
 
 
 def detail_for(report_id: int, version: str, created: str) -> str:
-    """Le rapport réel, redaté et reversionné. Une version par point de mesure."""
+    """The real report with another version and date."""
     return (DETAIL
             .replace("576.0.0.42.73", version)
             .replace("31 août 2026 07:31", created))
@@ -30,12 +29,12 @@ def list_page(refs: list[tuple[int, str]], next_page: int | None) -> str:
         f'<a href="/fr/reports/{report_id}/" class="stretched-link report-link"></a>'
         f'<div class="small"><b>Version {version} - google</b></div>'
         for report_id, version in refs)
-    suivant = f'<a class="page-link" href="?page={next_page}">Suivant</a>' if next_page else ""
-    return blocks + suivant
+    next_link = f'<a class="page-link" href="?page={next_page}">Suivant</a>' if next_page else ""
+    return blocks + next_link
 
 
-# Deux pages, du plus récent au plus ancien comme chez Exodus, avec un re-scan de la
-# version 2.0 (rapports 30 et 20) que la dédup doit ramener à un seul détail.
+# Two pages, most recent first like Exodus, with a rescan of version 2.0 (reports 30 and
+# 20) that deduplication must reduce to one report.
 PAGES = {
     1: list_page([(30, "2.0"), (20, "2.0"), (10, "1.0")], next_page=2),
     2: list_page([(5, "0.9")], next_page=None),
@@ -48,7 +47,7 @@ DETAILS = {
 
 
 class FakeClient:
-    """Compte ses appels. Un id absent de DETAILS est une erreur du test, pas du code."""
+    """Records its calls."""
 
     instances: list["FakeClient"] = []
 
@@ -73,7 +72,7 @@ class FakeClient:
 
 @pytest.fixture
 def lab(tmp_path, site, monkeypatch):
-    """Un dépôt de travail jetable : corpus d'une application, store et runs vides."""
+    """A disposable work directory: a one-application corpus, no store, no runs."""
     corpus.write([CorpusEntry(slug="facebook", handle=HANDLE, app_name="Facebook")],
                  tmp_path / "corpus.json")
     monkeypatch.setattr(cli, "CORPUS_PATH", tmp_path / "corpus.json")
@@ -94,16 +93,16 @@ def series(lab) -> list[dict]:
     return [json.loads(line) for line in path.read_text("utf-8").splitlines()]
 
 
-def test_run_complet_suit_la_pagination_et_dedoublonne(lab, site, capsys):
+def test_a_full_run_follows_pagination_and_deduplicates(lab, site, capsys):
     assert run(site, "--write") == 0
     client = FakeClient.instances[0]
 
     assert client.pages == [1, 2]
-    # 30 et 20 portent la même version : un seul détail demandé, le plus ancien des deux.
+    # 30 and 20 carry the same version: only the older one is requested.
     assert client.fetched == [5, 10, 20]
 
 
-def test_snapshots_ecrits_dans_l_ordre_du_temps(lab, site, capsys):
+def test_snapshots_are_written_in_chronological_order(lab, site, capsys):
     run(site, "--write")
     rows = series(lab)
     assert [r["version_name"] for r in rows] == ["0.9", "1.0", "2.0"]
@@ -113,9 +112,8 @@ def test_snapshots_ecrits_dans_l_ordre_du_temps(lab, site, capsys):
     assert rows[2]["previous_observed_at"] == rows[1]["observed_at"]
 
 
-def test_second_run_ne_redemande_aucun_rapport(lab, site, capsys):
-    """Un rapport déjà dans la série n'est pas redemandé, même cache vidé : le backfill
-    se relance sur une autre machine sans repayer 300 requêtes."""
+def test_a_second_run_requests_no_report_again(lab, site, capsys):
+    """Stored reports are skipped even with an empty cache, e.g. on another machine."""
     run(site, "--write")
     run(site, "--write")
 
@@ -123,14 +121,14 @@ def test_second_run_ne_redemande_aucun_rapport(lab, site, capsys):
     assert len(series(lab)) == 3
 
 
-def test_dry_run_n_ecrit_ni_snapshot_ni_rapport_de_run(lab, site, capsys):
+def test_a_dry_run_writes_neither_snapshot_nor_run_report(lab, site, capsys):
     assert run(site) == 0
     assert not (lab / "snapshots").exists()
     assert not (lab / "runs").exists()
     assert len(capsys.readouterr().out.strip().splitlines()) == 3
 
 
-def test_rapport_de_run_liste_les_doublons_ecartes(lab, site, capsys):
+def test_the_run_report_lists_discarded_duplicates(lab, site, capsys):
     run(site, "--write")
     report = json.loads(next((lab / "runs").glob("*.json")).read_text("utf-8"))
     app = report["apps"][0]
@@ -141,9 +139,8 @@ def test_rapport_de_run_liste_les_doublons_ecartes(lab, site, capsys):
     assert report["totals"]["http"]["requests"] == 5
 
 
-def test_max_versions_prend_les_plus_recentes(lab, site, capsys):
-    """Un run volontairement partiel doit ramener le présent ; le passé se complète au
-    run suivant."""
+def test_max_versions_takes_the_most_recent(lab, site, capsys):
+    """A partial run must bring the present; later runs fill in the past."""
     run(site, "--write", "--max-versions", "1")
     assert FakeClient.instances[0].fetched == [20]
     assert [r["version_name"] for r in series(lab)] == ["2.0"]

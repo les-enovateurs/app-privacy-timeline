@@ -1,9 +1,4 @@
-"""La commande analyze de bout en bout, sur le vrai APK de fixture.
-
-Le point de contrôle du projet est ici : --compare confronte l'analyse au snapshot
-Exodus de la même version. Ce que ces tests vérifient, c'est que la divergence est dite,
-pas qu'elle est absente.
-"""
+"""The analyze command end to end, on the real fixture APK."""
 
 import json
 from pathlib import Path
@@ -26,9 +21,7 @@ def lab(tmp_path, monkeypatch):
                               app_name="F-Droid Privileged")], tmp_path / "corpus.json")
     monkeypatch.setattr(cli, "CORPUS_PATH", tmp_path / "corpus.json")
     monkeypatch.setattr(cli, "SNAPSHOT_ROOT", tmp_path / "snapshots")
-    # Les preuves suivent le snapshot : sans cette ligne, un test qui écrit dépose un
-    # fichier dans le vrai `evidence/` du dépôt et fausse la prochaine passe de
-    # `candidates`. C'est arrivé le 2026-09-10.
+    # Otherwise a test using --write would pollute the real `evidence/` directory.
     monkeypatch.setattr(cli, "EVIDENCE_ROOT", tmp_path / "evidence")
     monkeypatch.setattr(cli, "RUNS_ROOT", tmp_path / "runs")
     monkeypatch.setattr(cli, "SIGNATURES_PATH", tmp_path / "signatures.json")
@@ -55,21 +48,20 @@ def seed_exodus(lab, version="0.2.13", permissions=PERMISSIONS):
         permissions=permissions, trackers=[], provenance_ref="123456")], write=True)
 
 
-def test_sans_catalogue_la_commande_refuse(lab, site, capsys):
-    """Une liste de pisteurs vide voudrait dire « pas cherché » et serait lue comme
-    « pas trouvé »."""
+def test_without_a_catalog_the_command_refuses(lab, site, capsys):
+    """An empty tracker list would mean "not searched" and read as "none found"."""
     assert run(site) == 1
-    assert "catalogue de signatures absent" in capsys.readouterr().err
+    assert "signature catalog missing" in capsys.readouterr().err
 
 
-def test_sans_catalogue_mais_explicitement_le_snapshot_est_marque(lab, site, capsys):
+def test_explicitly_skipping_the_catalog_flags_the_snapshot(lab, site, capsys):
     assert run(site, "--without-signatures") == 0
     snap = json.loads(capsys.readouterr().out.strip())
     assert "trackers_not_analyzed" in snap["quality_flags"]
     assert snap["catalog_version"] is None
 
 
-def test_analyse_complete(lab, site, capsys):
+def test_full_analysis(lab, site, capsys):
     write_signatures(lab)
     assert run(site) == 0
     snap = json.loads(capsys.readouterr().out.strip())
@@ -83,13 +75,13 @@ def test_analyse_complete(lab, site, capsys):
     assert snap["dex_method_count"] == 185
 
 
-def test_dry_run_n_ecrit_pas(lab, site, capsys):
+def test_a_dry_run_writes_nothing(lab, site, capsys):
     write_signatures(lab)
     run(site)
     assert not (lab / "snapshots").exists()
 
 
-def test_write_ingere_le_snapshot(lab, site, capsys):
+def test_write_stores_the_snapshot(lab, site, capsys):
     write_signatures(lab)
     run(site, "--write")
     rows = store.read(lab / "snapshots", HANDLE)
@@ -97,41 +89,37 @@ def test_write_ingere_le_snapshot(lab, site, capsys):
     assert rows[0]["source"] == "apk-static"
 
 
-def test_comparaison_sans_reference_le_dit(lab, site, capsys):
+def test_comparing_without_a_reference_says_so(lab, site, capsys):
     write_signatures(lab)
     run(site, "--compare")
-    assert "comparaison impossible" in capsys.readouterr().err
+    assert "cannot compare" in capsys.readouterr().err
 
 
-def test_comparaison_permissions_identiques(lab, site, capsys):
-    """Le critère du point de contrôle : les permissions sont lues du manifeste des deux
-    côtés, elles doivent coïncider."""
+def test_identical_permissions_are_reported(lab, site, capsys):
+    """Both sides read permissions from the manifest, so they must match."""
     write_signatures(lab)
     seed_exodus(lab)
     run(site, "--compare")
     out = capsys.readouterr().out
-    assert "comparaison avec exodus-web (123456)" in out
-    assert "permissions identiques" in out
+    assert "comparison with exodus-web (123456)" in out
+    assert "permissions identical" in out
 
 
-def test_comparaison_permissions_divergentes(lab, site, capsys):
-    """Une divergence signifie que l'analyseur est faux. Elle doit sauter aux yeux, pas
-    se lire dans un JSON de 5 Ko."""
+def test_different_permissions_stand_out(lab, site, capsys):
+    """A difference means the analyzer is wrong."""
     write_signatures(lab)
     seed_exodus(lab, permissions=[*PERMISSIONS, "android.permission.RECORD_AUDIO"])
     run(site, "--compare")
     out = capsys.readouterr().out
-    assert "DIVERGENTES" in out
+    assert "DIFFERENT" in out
     assert "RECORD_AUDIO" in out
 
 
-def test_xapk_depose_a_la_main_est_fusionne(lab, site, capsys, xapk_deux_parts,
-                                             monkeypatch):
-    """APKPure ne sert que du XAPK, même pour une calculatrice de 7 Mo : un binaire
-    déposé à la main en est un aussi. `analyze` le fusionne au lieu de refuser."""
+def test_a_local_xapk_is_merged(lab, site, capsys, two_part_xapk, monkeypatch):
+    """APKPure only serves XAPK files, so a local binary is often one."""
     monkeypatch.setattr(cli, "CACHE_ROOT", lab / "cache")
     write_signatures(lab)
-    assert cli.main(["--site-repo", str(site), "analyze", str(xapk_deux_parts),
+    assert cli.main(["--site-repo", str(site), "analyze", str(two_part_xapk),
                      "--slug", "fdroid-privileged"]) == 0
     snap = json.loads(capsys.readouterr().out.strip())
 
@@ -141,14 +129,14 @@ def test_xapk_depose_a_la_main_est_fusionne(lab, site, capsys, xapk_deux_parts,
     assert list((lab / "cache").rglob("*.apk")) == []
 
 
-def test_fichier_absent(lab, site, capsys):
+def test_missing_file_is_an_error(lab, site, capsys):
     write_signatures(lab)
-    assert cli.main(["--site-repo", str(site), "analyze", "/nulle/part.apk",
+    assert cli.main(["--site-repo", str(site), "analyze", "/no/such/file.apk",
                      "--slug", "fdroid-privileged"]) == 1
-    assert "introuvable" in capsys.readouterr().err
+    assert "file not found" in capsys.readouterr().err
 
 
-def test_slug_hors_corpus(lab, site, capsys):
+def test_slug_outside_the_corpus_is_an_error(lab, site, capsys):
     write_signatures(lab)
     with pytest.raises(SystemExit):
-        cli.main(["--site-repo", str(site), "analyze", APK, "--slug", "inconnu"])
+        cli.main(["--site-repo", str(site), "analyze", APK, "--slug", "unknown"])

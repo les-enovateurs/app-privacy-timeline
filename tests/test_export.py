@@ -1,9 +1,4 @@
-"""La jointure du dataset, hors CLI.
-
-Deux propriétés portent tout le module : une tranche par application ne garde que les
-lignes qui citent son handle, et elle les garde **entières** — la prévalence sur le
-corpus est le fait opposable, la réduire à l'application courante la fausserait.
-"""
+"""The dataset join: rows are selected per app and kept whole."""
 
 import json
 
@@ -22,31 +17,29 @@ def snap(version="1.0", source="apk-static", observed_at="2026-09-10T00:00:00+00
             "trackers": [], "quality_flags": []}
 
 
-def test_handles_nus_et_handles_objets_sont_lus_pareil():
-    """`endpoints.json` liste des handles, `candidates.json` des objets. Les deux
-    producteurs ont raison ; c'est à la jointure de s'adapter."""
+def test_plain_handles_and_handle_objects_are_read_alike():
+    """`endpoints.json` lists handles, `candidates.json` lists objects."""
     assert export.handles_of({"apps": ["com.a", "com.b"]}) == {"com.a", "com.b"}
     assert export.handles_of({"apps": [{"handle": "com.a", "class_count": 3}]}) == {"com.a"}
     assert export.handles_of({}) == set()
 
 
-def test_slice_for_ne_garde_que_les_lignes_de_l_application():
+def test_slice_for_keeps_only_the_rows_of_the_app():
     rows = [{"host": "api.tiers.com", "apps": ["com.app.x", "com.app.y"]},
             {"host": "api.autre.com", "apps": ["com.app.y"]}]
     assert [r["host"] for r in export.slice_for("com.app.x", rows)] == ["api.tiers.com"]
 
 
-def test_la_tranche_garde_la_prevalence_du_corpus():
-    """Le fait est « deux applications parlent à cet hôte », pas « une »."""
+def test_a_slice_keeps_the_corpus_prevalence():
     rows = [{"host": "api.tiers.com", "apps": ["com.app.x", "com.app.y"], "app_count": 2}]
-    tranche = export.slice_for("com.app.x", rows)
-    assert tranche[0]["app_count"] == 2
-    assert tranche[0]["apps"] == ["com.app.x", "com.app.y"]
+    rows_of_app = export.slice_for("com.app.x", rows)
+    assert rows_of_app[0]["app_count"] == 2
+    assert rows_of_app[0]["apps"] == ["com.app.x", "com.app.y"]
 
 
-def test_le_document_compte_ce_qu_il_porte():
-    série = [snap("1.0", source="exodus-git"), snap("2.0")]
-    doc = export.app_document(entry(), série, [{"has_change": True}],
+def test_the_document_counts_what_it_holds():
+    series = [snap("1.0", source="exodus-git"), snap("2.0")]
+    doc = export.app_document(entry(), series, [{"has_change": True}],
                               hosts=[{"host": "api.tiers.com"}],
                               accounts=[{"id": "firebase-project"}],
                               candidates=[{"package": "com.tiers.sdk"}])
@@ -56,22 +49,21 @@ def test_le_document_compte_ce_qu_il_porte():
     assert doc["latest"]["version_name"] == "2.0"
 
 
-def test_latest_garde_les_drapeaux_de_qualite():
-    """`project` refuse de publier un point `trackers_not_analyzed` ; le dataset privé
-    doit au contraire le montrer, sinon son lecteur ne peut pas le refuser lui-même."""
-    marqué = {**snap("2.0"), "quality_flags": ["trackers_not_analyzed"]}
-    doc = export.app_document(entry(), [marqué], [], hosts=[], accounts=[],
+def test_latest_keeps_its_quality_flags():
+    """`project` refuses such a snapshot; here the reader must be able to see the flag."""
+    flagged = {**snap("2.0"), "quality_flags": ["trackers_not_analyzed"]}
+    doc = export.app_document(entry(), [flagged], [], hosts=[], accounts=[],
                               candidates=[])
     assert doc["latest"]["quality_flags"] == ["trackers_not_analyzed"]
 
 
-def test_une_application_sans_snapshot_a_un_latest_nul_et_pas_une_invention():
+def test_an_app_without_snapshot_has_a_null_latest():
     doc = export.app_document(entry(), [], [], hosts=[], accounts=[], candidates=[])
     assert doc["latest"] is None
     assert doc["counts"]["snapshots"] == 0
 
 
-def test_le_manifeste_totalise_les_documents():
+def test_the_manifest_adds_up_the_documents():
     docs = [export.app_document(entry(slug="x", handle="com.app.x"), [snap()], [],
                                 hosts=[{"host": "a"}], accounts=[], candidates=[]),
             export.app_document(entry(slug="y", handle="com.app.y"), [snap()], [],
@@ -87,20 +79,20 @@ def test_le_manifeste_totalise_les_documents():
     assert man["visibility"] == "private"
 
 
-def test_le_manifeste_nomme_le_fichier_de_chaque_application():
+def test_the_manifest_names_the_file_of_each_app():
     doc = export.app_document(entry(), [snap("3.1")], [], hosts=[], accounts=[],
                               candidates=[])
-    ligne = export.index_entry(doc, "apps/x.json")
-    assert ligne == {"slug": "x", "handle": "com.app.x", "file": "apps/x.json",
+    line = export.index_entry(doc, "apps/x.json")
+    assert line == {"slug": "x", "handle": "com.app.x", "file": "apps/x.json",
                      "version": "3.1", "counts": doc["counts"]}
 
 
-def test_l_empreinte_declare_un_document_absent(tmp_path):
+def test_the_digest_declares_a_missing_document(tmp_path):
     assert export.digest(tmp_path / "keys.json") == {"file": "keys.json",
                                                      "present": False}
 
 
-def test_l_empreinte_d_un_document_present_porte_sa_taille(tmp_path):
+def test_the_digest_of_an_existing_document_has_its_size(tmp_path):
     path = tmp_path / "keys.json"
     path.write_text('{"accounts": []}', "utf-8")
     found = export.digest(path)
@@ -108,11 +100,10 @@ def test_l_empreinte_d_un_document_present_porte_sa_taille(tmp_path):
     assert len(found["sha256"]) == 64
 
 
-def test_deux_exports_du_meme_etat_donnent_les_memes_octets():
-    """Ce qui rend la comparaison octet à octet possible, donc le diff lisible."""
+def test_two_exports_of_the_same_state_give_the_same_bytes():
     doc = export.app_document(entry(), [snap()], [], hosts=[], accounts=[],
                               candidates=[])
-    autre = export.app_document(entry(), [snap()], [], hosts=[], accounts=[],
+    second = export.app_document(entry(), [snap()], [], hosts=[], accounts=[],
                                 candidates=[])
-    assert export.dumps(doc) == export.dumps(autre)
+    assert export.dumps(doc) == export.dumps(second)
     assert json.loads(export.dumps(doc))["slug"] == "x"

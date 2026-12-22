@@ -1,10 +1,11 @@
-"""Corpus des applications suivies, seedé depuis les fiches de comparaison du site."""
+"""The followed apps, seeded from the site's compare and manual files."""
 
 from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Iterator
 
 COMPARE_RELDIR = "public/data/compare"
 MANUAL_RELDIR = "public/data/manual"
@@ -20,60 +21,51 @@ class CorpusEntry:
 
     @property
     def compare_relpaths(self) -> list[str]:
-        """Tous les fichiers du site qui décrivent ce handle, alias compris.
+        """Every compare file describing this handle, aliases included.
 
-        Deux slugs peuvent pointer sur le même paquet — alibaba.json et aliexpress.json
-        portent tous deux com.alibaba.aliexpresshd. Comme le store est clé par handle,
-        leurs deux historiques appartiennent à la même série ; n'en lire qu'un perdrait
-        purement et simplement l'autre.
+        Their histories belong to one series: reading only one file would lose the others.
         """
         return [f"{COMPARE_RELDIR}/{slug}.json" for slug in [self.slug, *self.aliases]]
 
 
-def seed(site_repo: Path) -> tuple[list[CorpusEntry], list[dict]]:
-    """Parcourt public/data/compare/*.json et en tire {slug, handle, app_name}.
-
-    Le corpus ne peut pas venir de services.json : son champ exodus est un booléen à
-    true pour 124 services sur 135, sans aucune valeur d'identification.
-
-    Deux filtres. Un fichier sans champ handle n'est pas une application mais un
-    catalogue — breaches, permissions, trackers, dpo-directory... — et sort du corpus
-    sans erreur. Un handle déjà pris devient un alias : le corpus est clé par handle
-    parce que le store l'est aussi, et deux slugs pointant sur le même handle
-    fusionneraient deux histoires distinctes dans une même série. Cas réel :
-    alibaba.json et aliexpress.json portent tous deux com.alibaba.aliexpresshd.
-    """
-    entries: dict[str, CorpusEntry] = {}
-    issues: list[dict] = []
-    for path in sorted((site_repo / COMPARE_RELDIR).glob("*.json")):
-        slug = path.stem
+def _read_docs(folder: Path, issues: list[dict]) -> Iterator[tuple[str, object]]:
+    """Yield (slug, document) for each JSON file, recording the unreadable ones in issues."""
+    for path in sorted(folder.glob("*.json")):
         try:
             doc = json.loads(path.read_text("utf-8"))
         except json.JSONDecodeError as exc:
-            issues.append({"slug": slug, "reason": "invalid_json", "detail": str(exc)})
+            issues.append({"slug": path.stem, "reason": "invalid_json", "detail": str(exc)})
             continue
+        yield path.stem, doc
+
+
+def seed(site_repo: Path) -> tuple[list[CorpusEntry], list[dict]]:
+    """Build the corpus from the site's files, and list what went wrong.
+
+    A compare file without a handle is a catalogue (trackers, permissions...), not an app,
+    and is skipped. A handle already seen becomes an alias, because the store has one series
+    per handle: alibaba.json and aliexpress.json both describe com.alibaba.aliexpresshd.
+    """
+    entries: dict[str, CorpusEntry] = {}
+    issues: list[dict] = []
+    for slug, doc in _read_docs(site_repo / COMPARE_RELDIR, issues):
         if not isinstance(doc, dict) or not doc.get("handle"):
             continue
         handle = doc["handle"]
         if handle in entries:
             entries[handle].aliases.append(slug)
             issues.append({"slug": slug, "reason": "duplicate_handle",
-                           "detail": f"{handle} déjà porté par {entries[handle].slug}"})
+                           "detail": f"{handle} already used by {entries[handle].slug}"})
             continue
         entries[handle] = CorpusEntry(slug=slug, handle=handle,
                                       app_name=doc.get("app_name") or slug)
-    # Draft and newly published fiches name their app before any compare file exists:
+    # Draft and newly published records name their app before any compare file exists:
     # without them the watch never fetches the first version.
-    for path in sorted((site_repo / MANUAL_RELDIR).glob("*.json")):
-        try:
-            doc = json.loads(path.read_text("utf-8"))
-        except json.JSONDecodeError as exc:
-            issues.append({"slug": path.stem, "reason": "invalid_json", "detail": str(exc)})
-            continue
+    for slug, doc in _read_docs(site_repo / MANUAL_RELDIR, issues):
         handle = ((doc.get("playstore") or {}).get("id") if isinstance(doc, dict) else None)
         if handle and handle not in entries:
-            entries[handle] = CorpusEntry(slug=path.stem, handle=handle,
-                                          app_name=doc.get("name") or path.stem,
+            entries[handle] = CorpusEntry(slug=slug, handle=handle,
+                                          app_name=doc.get("name") or slug,
                                           source="umd-fiche")
     return list(entries.values()), issues
 
@@ -105,20 +97,11 @@ def by_slug(entries: list[CorpusEntry]) -> dict[str, CorpusEntry]:
 
 
 def app_list(path: Path, entries: list[CorpusEntry]) -> tuple[list[CorpusEntry], list[str]]:
-    """Les entrées désignées par un fichier de slugs. Rend aussi les slugs inconnus.
+    """The entries listed in a file of slugs, plus the slugs not in the corpus.
 
-    Un slug par ligne, `#` commente une ligne ou une fin de ligne, les lignes vides sont
-    ignorées. Un fichier plutôt qu'une suite de --app parce qu'il se commit, se relit et
-    se rejoue à l'identique : une passe à échelle réduite n'a d'intérêt que si on peut
-    dire exactement sur quoi elle a porté.
-
-    L'ordre du fichier est celui du run et n'est pas trié. Un run qui télécharge dure des
-    dizaines de minutes ; s'il est interrompu, il doit avoir couvert ce que l'humain a mis
-    en tête de liste. Un slug répété n'est rendu qu'une fois — le retélécharger coûterait
-    155 Mo pour rien.
-
-    Les inconnus sont rendus plutôt que levés : c'est à l'appelant de refuser toute la
-    liste avant la première requête, pas de s'arrêter à la première ligne fautée.
+    One slug per line, `#` starts a comment. File order is kept so that an interrupted run
+    has covered the top of the list. Unknown slugs are returned, not raised, so the caller
+    can refuse the whole list before the first request.
     """
     index = by_slug(entries)
     chosen: list[CorpusEntry] = []

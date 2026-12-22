@@ -1,7 +1,7 @@
 [project]
 name = "apklab"
 version = "0.1.0"
-description = "Analyse statique d'APK Android et historisation pour Unlock My Data"
+description = "Static analysis of Android APKs, tracked over time, for Unlock My Data"
 requires-python = ">=3.11"
 dependencies = ["jsonschema>=4.21", "androguard>=4.1"]
 

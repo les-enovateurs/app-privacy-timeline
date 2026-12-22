@@ -1,10 +1,12 @@
-"""apklab — CLI. Aucune commande n'écrit sans --write."""
+"""apklab command line. No command writes without --write."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
+from datetime import date, datetime, timezone
 from importlib.metadata import entry_points
 from pathlib import Path
 
@@ -39,52 +41,91 @@ DEFAULT_SITE_REPO = Path("../reboot")
 
 
 def _err(msg: str) -> int:
-    print(f"erreur : {msg}", file=sys.stderr)
+    print(f"error: {msg}", file=sys.stderr)
     return 1
 
 
+def _dry_run_notice() -> None:
+    print("dry-run: use --write to write to disk", file=sys.stderr)
+
+
+def _print_run_outcome(report_path: Path | None) -> None:
+    if report_path:
+        print(f"report: {report_path}", file=sys.stderr)
+    else:
+        _dry_run_notice()
+
+
 def _select(entries, app: str | None, all_: bool):
-    """--app <slug> ou --all. Jamais tout le corpus par défaut."""
+    """Entries for --app <slug> or --all. Never the whole corpus by default."""
     if app:
         found = corpus.by_slug(entries).get(app)
         if not found:
-            raise SystemExit(_err(f"slug inconnu dans le corpus : {app}"))
+            raise SystemExit(_err(f"slug not in the corpus: {app}"))
         return [found]
     if all_:
         return sorted(entries, key=lambda e: e.slug)
-    raise SystemExit(_err("préciser --app <slug> ou --all"))
+    raise SystemExit(_err("specify --app <slug> or --all"))
 
 
 def _scope(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--app", help="limiter à un slug")
-    parser.add_argument("--all", action="store_true", help="tout le corpus")
-    parser.add_argument("--write", action="store_true", help="écrire sur le disque")
+    parser.add_argument("--app", help="limit to one slug")
+    parser.add_argument("--all", action="store_true", help="the whole corpus")
+    parser.add_argument("--write", action="store_true", help="write to disk")
 
 
+# --------------------------------------------------------------------- corpus
 
 def cmd_corpus_seed(args) -> int:
     entries, issues = corpus.seed(args.site_repo)
     if CORPUS_PATH.exists():
         entries = corpus.merge(entries, corpus.load(CORPUS_PATH))
     for issue in issues:
-        print(f"  ! {issue['slug']} : {issue['reason']} — {issue['detail']}", file=sys.stderr)
-    print(f"{len(entries)} application(s), {len(issues)} anomalie(s)")
+        print(f"  ! {issue['slug']}: {issue['reason']} — {issue['detail']}", file=sys.stderr)
+    print(f"{len(entries)} application(s), {len(issues)} issue(s)")
     if args.write:
         corpus.write(entries, CORPUS_PATH)
-        print(f"écrit : {CORPUS_PATH}")
+        print(f"written: {CORPUS_PATH}")
     else:
-        print("dry-run — relancer avec --write pour écrire corpus.json")
+        print("dry-run: use --write to write corpus.json")
     return 0
 
 
 def cmd_corpus_list(args) -> int:
     for entry in sorted(corpus.load(CORPUS_PATH), key=lambda e: e.slug):
-        alias = f"  (alias : {', '.join(entry.aliases)})" if entry.aliases else ""
+        alias = f"  (aliases: {', '.join(entry.aliases)})" if entry.aliases else ""
         print(f"{entry.slug:<32} {entry.handle}{alias}")
     return 0
 
 
-# --------------------------------------------------------------- backfill-git
+# ------------------------------------------------------------------ backfills
+
+def _emit_snapshots(snaps: list[Snapshot], totals: dict, write: bool) -> dict:
+    """Print snapshots as JSONL, store them under --write, and return the store stats."""
+    totals["snapshots"] += len(snaps)
+    for snap in snaps:
+        print(json.dumps(snap.to_dict(), ensure_ascii=False, sort_keys=True))
+    if not (write and snaps):
+        return {}
+    stats = store.ingest(SNAPSHOT_ROOT, snaps, write=True)
+    totals["written"] += stats.get("appended", 0)
+    return stats
+
+
+def _read_blobs(site_repo: Path, entry, revs, report: dict, totals: dict) -> list:
+    """The file content at each revision. Unreadable ones go to the run report."""
+    blobs = []
+    for rev in revs:
+        try:
+            raw = gitlog.blob(site_repo, rev.sha, rev.path)
+        except gitlog.GitError as exc:
+            totals["errors"] += 1
+            runreport.add_app(report, entry.slug, entry.handle, "error",
+                              sha=rev.sha, detail=str(exc))
+            continue
+        blobs.append(backfill_git.RevisionBlob(rev.sha, rev.authored_at, rev.path, raw))
+    return blobs
+
 
 def cmd_backfill_git(args) -> int:
     entries = _select(corpus.load(CORPUS_PATH), args.app, args.all)
@@ -104,35 +145,16 @@ def cmd_backfill_git(args) -> int:
             totals["errors"] += 1
             runreport.add_app(report, entry.slug, entry.handle, "error", detail=str(exc))
             continue
-        # Le store suppose des insertions chronologiques ; deux fichiers fusionnés
-        # arrivent forcément entrelacés.
+        # The store expects chronological inserts; merged files come interleaved.
         revs.sort(key=lambda rev: rev.authored_at)
         if not revs:
             runreport.add_app(report, entry.slug, entry.handle, "no_revision")
             continue
 
-        blobs = []
-        for rev in revs:
-            try:
-                raw = gitlog.blob(args.site_repo, rev.sha, rev.path)
-            except gitlog.GitError as exc:
-                totals["errors"] += 1
-                runreport.add_app(report, entry.slug, entry.handle, "error",
-                                  sha=rev.sha, detail=str(exc))
-                continue
-            blobs.append(backfill_git.RevisionBlob(rev.sha, rev.authored_at, rev.path, raw))
-
+        blobs = _read_blobs(args.site_repo, entry, revs, report, totals)
         snaps, issues = backfill_git.snapshots_for(entry, blobs, names)
-        totals["snapshots"] += len(snaps)
         totals["skipped"] += len(issues)
-
-        for snap in snaps:
-            print(json.dumps(snap.to_dict(), ensure_ascii=False, sort_keys=True))
-
-        stats = {}
-        if args.write and snaps:
-            stats = store.ingest(SNAPSHOT_ROOT, snaps, write=True)
-            totals["written"] += stats.get("appended", 0)
+        stats = _emit_snapshots(snaps, totals, args.write)
 
         runreport.add_app(report, entry.slug, entry.handle,
                           "ok" if snaps else "no_snapshot",
@@ -143,28 +165,20 @@ def cmd_backfill_git(args) -> int:
 
     path = runreport.finish(report, totals, RUNS_ROOT, args.write)
     print(runreport.summary(totals), file=sys.stderr)
-    if path:
-        print(f"rapport : {path}", file=sys.stderr)
-    else:
-        print("dry-run — relancer avec --write pour écrire", file=sys.stderr)
+    _print_run_outcome(path)
     return 0
 
 
-# ------------------------------------------------------------ backfill-exodus
-
-# Garde-fou de pagination. Facebook, l'application la plus scannée du corpus, tient en
-# 12 pages ; 100 pages signifierait que la pagination boucle et non qu'une application
-# a 2500 rapports.
+# Pagination guard. The most scanned application of the corpus has 12 pages, so reaching
+# 100 means the pagination loops.
 MAX_LIST_PAGES = 100
 
 
 def _report_refs(client, handle: str, max_pages: int) -> list:
-    """Toutes les lignes de rapport d'une application, page après page.
+    """Every report row of an application, page after page.
 
-    On suit le lien « Suivant » plutôt que de compter jusqu'au numéro de la dernière
-    page : le nombre de pages change entre deux requêtes dès qu'Exodus publie un scan.
-    Un numéro de page qui ne progresse pas arrête la boucle — une pagination qui
-    revient sur elle-même ferait tourner le run sans fin.
+    Follows the "next" link because the page count changes whenever Exodus publishes a
+    scan. A page number that does not increase ends the loop.
     """
     limit = max_pages or MAX_LIST_PAGES
     refs, page, pages = [], 1, 0
@@ -174,6 +188,31 @@ def _report_refs(client, handle: str, max_pages: int) -> list:
         pages += 1
         page = next_page if next_page and next_page > page else None
     return refs
+
+
+def _fetch_exodus_snapshots(client, entry, names, refs, totals: dict) -> tuple[list, list]:
+    """Snapshots in chronological order, and one issue per rejected report."""
+    snaps, issues = [], []
+    for ref in refs:
+        try:
+            parsed = backfill_exodus.parse_report(client.report(ref.report_id), ref.report_id)
+        except exodusweb.NotFound as exc:
+            issues.append(backfill_exodus.Issue(str(ref.report_id), "not_found", str(exc)))
+            continue
+        except exodusweb.HttpError as exc:
+            totals["errors"] += 1
+            issues.append(backfill_exodus.Issue(str(ref.report_id), "http_error", str(exc)))
+            continue
+        except backfill_exodus.ParseError as exc:
+            issues.append(backfill_exodus.Issue(str(ref.report_id), "parse_error", str(exc)))
+            continue
+        snap, issue = backfill_exodus.snapshot_for(entry, parsed, names, ref)
+        if issue:
+            issues.append(issue)
+            continue
+        snaps.append(snap)
+    snaps.sort(key=lambda s: s.observed_at)
+    return snaps, issues
 
 
 def cmd_backfill_exodus(args) -> int:
@@ -202,50 +241,20 @@ def cmd_backfill_exodus(args) -> int:
 
         refs, issues = backfill_exodus.dedupe_by_version(refs)
         if args.max_versions:
-            # Les plus récentes d'abord : un run volontairement partiel doit ramener le
-            # présent, le passé se complète au run suivant sans rien re-télécharger.
+            # Most recent first: a partial run brings the present, later runs fill the past.
             refs = sorted(refs, key=lambda r: r.report_id, reverse=True)[:args.max_versions]
             refs.sort(key=lambda r: r.report_id)
 
-        # Un rapport déjà dans la série n'est pas redemandé, même absent du cache : le
-        # backfill se relance sur une autre machine sans repayer 300 requêtes.
+        # Checked against the store, not the cache, so a backfill can resume on another
+        # machine without requesting every report again.
         known = {row.get("provenance_ref") for row in store.read(SNAPSHOT_ROOT, entry.handle)
                  if row.get("source") == "exodus-web"}
         todo = [ref for ref in refs if str(ref.report_id) not in known]
 
-        snaps = []
-        for ref in todo:
-            try:
-                html = client.report(ref.report_id)
-            except exodusweb.NotFound as exc:
-                issues.append(backfill_exodus.Issue(str(ref.report_id), "not_found", str(exc)))
-                continue
-            except exodusweb.HttpError as exc:
-                totals["errors"] += 1
-                issues.append(backfill_exodus.Issue(str(ref.report_id), "http_error", str(exc)))
-                continue
-            try:
-                parsed = backfill_exodus.parse_report(html, ref.report_id)
-            except backfill_exodus.ParseError as exc:
-                issues.append(backfill_exodus.Issue(str(ref.report_id), "parse_error", str(exc)))
-                continue
-            snap, issue = backfill_exodus.snapshot_for(entry, parsed, names, ref)
-            if issue:
-                issues.append(issue)
-                continue
-            snaps.append(snap)
-
-        snaps.sort(key=lambda s: s.observed_at)
-        totals["snapshots"] += len(snaps)
+        snaps, fetch_issues = _fetch_exodus_snapshots(client, entry, names, todo, totals)
+        issues = [*issues, *fetch_issues]
         totals["skipped"] += len(issues)
-
-        for snap in snaps:
-            print(json.dumps(snap.to_dict(), ensure_ascii=False, sort_keys=True))
-
-        stats = {}
-        if args.write and snaps:
-            stats = store.ingest(SNAPSHOT_ROOT, snaps, write=True)
-            totals["written"] += stats.get("appended", 0)
+        stats = _emit_snapshots(snaps, totals, args.write)
 
         runreport.add_app(report, entry.slug, entry.handle,
                           "ok" if snaps else "no_snapshot",
@@ -256,17 +265,14 @@ def cmd_backfill_exodus(args) -> int:
 
     path = runreport.finish(report, {**totals, "http": client.stats}, RUNS_ROOT, args.write)
     print(runreport.summary(totals), file=sys.stderr)
-    print(f"réseau : {client.stats['requests']} requête(s), "
-          f"{client.stats['cached']} depuis le cache, "
-          f"{client.stats['retries']} réessai(s)", file=sys.stderr)
-    if path:
-        print(f"rapport : {path}", file=sys.stderr)
-    else:
-        print("dry-run — relancer avec --write pour écrire", file=sys.stderr)
+    print(f"network: {client.stats['requests']} request(s), "
+          f"{client.stats['cached']} from cache, "
+          f"{client.stats['retries']} retry(ies)", file=sys.stderr)
+    _print_run_outcome(path)
     return 0
 
 
-# ----------------------------------------------------------------------- store
+# ---------------------------------------------------------------------- store
 
 def cmd_store_ingest(args) -> int:
     stream = sys.stdin if args.input == "-" else open(args.input, encoding="utf-8")
@@ -274,11 +280,11 @@ def cmd_store_ingest(args) -> int:
     stats = store.ingest(SNAPSHOT_ROOT, snaps, write=args.write)
     print(json.dumps(stats, ensure_ascii=False), file=sys.stderr)
     if not args.write:
-        print("dry-run — relancer avec --write pour écrire", file=sys.stderr)
+        _dry_run_notice()
     return 0
 
 
-# ------------------------------------------------------------------------ diff
+# ----------------------------------------------------------------------- diff
 
 def cmd_diff(args) -> int:
     entries = _select(corpus.load(CORPUS_PATH), args.app, args.all)
@@ -292,16 +298,14 @@ def cmd_diff(args) -> int:
             _write_deltas(entry.handle, deltas)
     print(f"{len(entries)} app(s) | {total} delta(s)", file=sys.stderr)
     if not args.write:
-        print("dry-run — relancer avec --write pour écrire", file=sys.stderr)
+        _dry_run_notice()
     return 0
 
 
 def _write_deltas(handle: str, deltas: list[dict]) -> None:
-    """Le fichier de deltas d'un handle, réécrit en entier.
+    """Rewrite a handle's whole delta file.
 
-    Réécrit et non complété : un snapshot inséré au milieu de la série change les
-    fenêtres des deltas qui l'entourent, et un fichier complété par la fin garderait
-    les anciennes à côté des nouvelles.
+    Never append: a snapshot inserted mid-series changes the windows of its neighbours.
     """
     if not deltas:
         return
@@ -310,25 +314,23 @@ def _write_deltas(handle: str, deltas: list[dict]) -> None:
         json.dumps(deltas, ensure_ascii=False, indent=2) + "\n", "utf-8")
 
 
-# --------------------------------------------------------------------- analyze
+# -------------------------------------------------------------------- analyze
 
 def cmd_analyze(args) -> int:
-    """Analyse d'un APK déposé à la main. Point de contrôle du projet.
+    """Analyse a local APK or XAPK.
 
-    Aucune automatisation ne se construit sur un analyseur non validé : --compare
-    confronte le résultat au snapshot Exodus de la *même version*, quand il existe. Une
-    divergence de permissions signifie que l'analyseur est faux, et on l'apprend avant
-    d'avoir écrit une ligne de téléchargement.
+    --compare checks the result against the Exodus snapshot of the same version: if the
+    permissions differ, the analyzer is wrong.
     """
     entry = _select(corpus.load(CORPUS_PATH), args.slug, False)[0]
     apk_path = Path(args.apk)
     if not apk_path.is_file():
-        return _err(f"fichier introuvable : {apk_path}")
+        return _err(f"file not found: {apk_path}")
 
-    catalogue = _signatures(args.without_signatures)
-    if catalogue is None:
-        return _err(_SANS_CATALOGUE.format(path=SIGNATURES_PATH))
-    trackers, catalog_version = catalogue
+    loaded = _signatures(args.without_signatures)
+    if loaded is None:
+        return _err(_NO_CATALOG.format(path=SIGNATURES_PATH))
+    trackers, catalog_version = loaded
 
     work = CACHE_ROOT / "parts" / entry.handle
     try:
@@ -338,10 +340,10 @@ def cmd_analyze(args) -> int:
     finally:
         _rmtree(work)
 
-    snap, refus = _snapshot(entry, apk, flags, trackers, catalog_version,
-                            args.site_repo, args.acquisition)
-    if refus:
-        return _err(refus)
+    snap, refusal = _snapshot(entry, apk, flags, trackers, catalog_version,
+                              args.site_repo, args.acquisition)
+    if refusal:
+        return _err(refusal)
 
     print(json.dumps(snap.to_dict(), ensure_ascii=False, sort_keys=True))
     print(_facts_line(apk, snap), file=sys.stderr)
@@ -352,55 +354,46 @@ def cmd_analyze(args) -> int:
     if args.write:
         stats = store.ingest(SNAPSHOT_ROOT, [snap], write=True)
         print(json.dumps(stats, ensure_ascii=False), file=sys.stderr)
-        _dit_le_refus(stats)
+        _report_refusal(stats)
     else:
-        print("dry-run — relancer avec --write pour écrire", file=sys.stderr)
+        _dry_run_notice()
     _write_evidence(apk, snap, args.write)
     return 0
 
 
-def _dit_le_refus(stats: dict) -> None:
-    """Un point refusé par le store doit se lire, pas se déduire d'un compteur à zéro.
-
-    Le seul motif de refus est `trackers_not_analyzed`, donc `--without-signatures` :
-    l'analyse reste valable pour les poids, mais elle n'a pas sa place dans une série
-    où elle se lirait comme un retrait de tous les pisteurs.
-    """
+def _report_refusal(stats: dict) -> None:
+    """Say why the store refused a point. `trackers_not_analyzed` is the only reason."""
     if stats.get("refused"):
-        print(f"  · {stats['refused']} point(s) non versé(s) à la série : pisteurs non "
-              "analysés, la liste vide se lirait comme un retrait", file=sys.stderr)
+        print(f"  · {stats['refused']} point(s) not added to the series: trackers were "
+              "not analyzed, and the empty list would read as a removal", file=sys.stderr)
 
 
-_SANS_CATALOGUE = ("catalogue de signatures absent : {path}\n"
-                   "  le récupérer avec `apklab signatures fetch --write`, ou passer\n"
-                   "  --without-signatures pour produire un snapshot sans pisteurs")
+_NO_CATALOG = ("signature catalog missing: {path}\n"
+               "  fetch it with `apklab signatures fetch --write`, or pass\n"
+               "  --without-signatures to produce a snapshot without trackers")
 
 
 def _signatures(without: bool) -> tuple[list, str | None] | None:
-    """Le catalogue, ou rien du tout si son absence n'a pas été assumée.
+    """The tracker catalog and its version, or None if it is missing and `without` is false.
 
-    Sans catalogue, une liste de pisteurs vide se lit « aucun pisteur » alors qu'elle
-    veut dire « pas cherché ». Les deux commandes qui produisent un snapshot
-    `apk-static` — `analyze` et `fetch` — refusent donc de tourner par défaut.
+    Without a catalog, an empty tracker list means "not searched", never "none": callers
+    must refuse to run unless the user asked for it.
     """
     if SIGNATURES_PATH.exists():
-        chargé = signatures.load(SIGNATURES_PATH, CORRECTIONS_PATH)
+        loaded = signatures.load(SIGNATURES_PATH, CORRECTIONS_PATH)
         if signatures.LAST_ORPHANS:
-            print(f"  ! correction(s) sans pisteur au catalogue, ignorée(s) : "
-                  f"{signatures.LAST_ORPHANS} — les retirer de {CORRECTIONS_PATH.name}",
+            print(f"  ! correction(s) matching no tracker in the catalog, ignored: "
+                  f"{signatures.LAST_ORPHANS} — remove them from {CORRECTIONS_PATH.name}",
                   file=sys.stderr)
-        return chargé
+        return loaded
     return ([], None) if without else None
 
 
 def _facts(path: Path, work: Path, size_scope: str) -> tuple[analyze.ApkFacts, list[str]]:
-    """Faits d'un binaire, XAPK fusionné ou APK unique.
+    """Facts and quality flags of a binary, either a merged XAPK or a single APK.
 
-    Le périmètre de poids n'est pas demandé pour un XAPK, il est déduit : ses parts sont
-    là, on les fusionne, le périmètre est `merged-xapk`. `--size-scope` ne sert qu'à
-    déclarer le périmètre d'un APK unique, que rien dans le fichier ne permet de
-    connaître — un `base.apk` extrait à la main d'un bundle est indistinguable d'un APK
-    monolithique.
+    `size_scope` only applies to a single APK: nothing in the file tells a `base.apk`
+    taken from a bundle from a monolithic APK. An XAPK is always `merged-xapk`.
     """
     if xapk.is_xapk(path):
         return analyze.facts_xapk(path, work)
@@ -409,39 +402,31 @@ def _facts(path: Path, work: Path, size_scope: str) -> tuple[analyze.ApkFacts, l
 
 def _snapshot(entry, apk, flags: list[str], trackers: list, catalog_version: str | None,
               site_repo: Path, acquisition: str) -> tuple[Snapshot | None, str | None]:
-    """Détection des pisteurs puis snapshot `apk-static`, ou un refus motivé."""
+    """Detect trackers and build the `apk-static` snapshot, or return why it is refused."""
     detection = signatures.detect(apk.class_names, trackers)
     for tracker_id, detail in detection.broken:
-        print(f"  ! signature illisible, pisteur {tracker_id} : {detail}", file=sys.stderr)
+        print(f"  ! unreadable signature, tracker {tracker_id}: {detail}", file=sys.stderr)
 
-    snap, refus = analyze.snapshot_for(
+    snap, refusal = analyze.snapshot_for(
         entry, apk, detection.tracker_ids, catalog.load_names(site_repo),
         catalog_version, _now(), acquisition=acquisition)
-    if refus:
-        return None, refus
+    if refusal:
+        return None, refusal
 
-    marques = set(snap.quality_flags) | set(flags)
+    quality_flags = set(snap.quality_flags) | set(flags)
     if not trackers:
-        # « Pas cherché » et « aucun trouvé » se contredisent, et les poser ensemble
-        # laissait un lecteur choisir la mauvaise lecture. Seul le premier est vrai.
-        marques.add("trackers_not_analyzed")
-        marques.discard("empty_trackers")
-    snap.quality_flags = sorted(marques)
+        # "Not searched" and "none found" contradict each other; only the first is true.
+        quality_flags.add("trackers_not_analyzed")
+        quality_flags.discard("empty_trackers")
+    snap.quality_flags = sorted(quality_flags)
     return snap, None
 
 
 def _write_evidence(apk: analyze.ApkFacts, snap: Snapshot, write: bool) -> None:
-    """Les preuves du binaire, à côté du snapshot et jamais dedans.
+    """Write the evidence of a binary, one file per version, next to its snapshot.
 
-    Écrites sous le même `--write` que le snapshot et seulement avec lui : une preuve
-    sans point de série décrirait une version dont rien ne dit qu'on l'a retenue, et
-    `candidates` compterait la prévalence d'un SDK sur des analyses écartées.
-
-    L'écriture est indexée par version : réanalyser la même version réécrit le même
-    fichier, une nouvelle version en ajoute un. C'est `evidence.load_all` qui décide
-    ensuite de ne garder que la plus récente par application — la plus récente **en
-    version**, ce qui autorise à remonter un vieux binaire sans qu'il se fasse passer
-    pour l'état courant de l'application.
+    Only together with the snapshot: otherwise `candidates` would count SDK prevalence
+    over discarded analyses.
     """
     if not write:
         return
@@ -451,21 +436,21 @@ def _write_evidence(apk: analyze.ApkFacts, snap: Snapshot, write: bool) -> None:
                          class_names=apk.class_names, domains=apk.domains,
                          credentials=apk.credentials)
     path = evidence.write(EVIDENCE_ROOT, doc)
-    print(f"  · preuves : {_court(path)} — {len(doc['packages'])} package(s), "
-          f"{len(doc['domains'])} domaine(s), "
-          f"{len(doc['credentials'])} identifiant(s) de compte", file=sys.stderr)
+    print(f"  · evidence: {_shorten(path)} — {len(doc['packages'])} package(s), "
+          f"{len(doc['domains'])} domain(s), "
+          f"{len(doc['credentials'])} account identifier(s)", file=sys.stderr)
     for found in doc["credentials"]:
-        shown = found.get("value") or f"{found['value_prefix']}… ({found['value_sha256']})"
-        print(f"    · {found['label']} : {shown}", file=sys.stderr)
+        print(f"    · {found['label']}: {_shown_value(found)}", file=sys.stderr)
 
 
-def _court(path: Path) -> str:
-    """Un chemin relatif au dépôt quand il en fait partie, absolu sinon.
+def _shown_value(credential: dict) -> str:
+    """The value when it is public, otherwise its prefix and hash."""
+    return (credential.get("value")
+            or f"{credential['value_prefix']}… ({credential['value_sha256']})")
 
-    `relative_to` lève sur un chemin extérieur — un répertoire temporaire de test, un
-    `--out` ailleurs — et un message d'avancement n'a pas le droit de faire échouer la
-    commande qu'il décrit.
-    """
+
+def _shorten(path: Path) -> str:
+    """The path relative to ROOT when it is inside it, unchanged otherwise."""
     try:
         return str(path.relative_to(ROOT))
     except ValueError:
@@ -474,106 +459,76 @@ def _court(path: Path) -> str:
 
 def _facts_line(apk: analyze.ApkFacts, snap: Snapshot) -> str:
     return (f"{apk.handle} {apk.version_name} — {len(snap.permissions)} permission(s), "
-            f"{len(snap.trackers)} pisteur(s), {apk.total_bytes} o "
+            f"{len(snap.trackers)} tracker(s), {apk.total_bytes} bytes "
             f"({apk.size_scope}), {len(apk.class_names)} classes, "
-            f"natif {apk.native_bytes} o {apk.native_abis or '—'}")
+            f"native {apk.native_bytes} bytes {apk.native_abis or '—'}")
 
 
 def _rmtree(path: Path) -> None:
-    import shutil
     shutil.rmtree(path, ignore_errors=True)
 
 
 def _reference(rows: list[dict], snap: Snapshot) -> tuple[dict, str]:
-    """Le snapshot Exodus auquel se comparer, et ce que vaut son identité de binaire.
+    """The Exodus snapshot to compare with, and how sure we are it is the same binary.
 
-    Trois rangs, du plus solide au plus faible, et le rang retenu est rendu avec la
-    référence : une comparaison dont on ignore la solidité ne vaut rien, et c'est
-    exactement ce qui a failli faire condamner l'analyseur sur Grindr le 2026-09-09.
-
-    À rang égal on prend le plus récent : deux rapports Exodus d'une même version
-    décrivent le même binaire, et le second a vu le catalogue le plus proche du nôtre.
+    Within a rank the latest wins: its tracker catalog is the closest to ours.
     """
     if snap.version_code:
         same_build = [row for row in rows if row.get("version_code") == snap.version_code]
         if same_build:
-            return same_build[-1], (f"version_code {snap.version_code} des deux côtés — "
-                                    "même build, comparaison solide")
+            return same_build[-1], (f"version_code {snap.version_code} on both sides — "
+                                    "same build, solid comparison")
     web = [row for row in rows if row["source"] == "exodus-web"]
     if web:
-        return web[-1], (f"version_name {snap.version_name} des deux côtés, version_code "
-                         "absent du rapport — même build probable, non garanti")
-    return rows[-1], (f"version_name {snap.version_name} seulement, snapshot issu du git "
-                      "du site — un écart de pisteurs peut venir d'un autre build")
+        return web[-1], (f"version_name {snap.version_name} on both sides, no version_code "
+                         "in the report — probably the same build, not guaranteed")
+    return rows[-1], (f"version_name {snap.version_name} only, snapshot taken from the "
+                      "site's git history — a tracker difference may come from another build")
 
 
 def _compare_to_exodus(entry, snap) -> None:
-    """Confronte le snapshot produit au rapport Exodus du même binaire.
+    """Compare the snapshot with the Exodus report of the same version.
 
-    **Le même `version_name` ne garantit pas le même binaire**, et s'y fier a failli
-    faire condamner l'analyseur. Mesuré le 2026-09-09 sur Grindr : la référence choisie
-    était un snapshot `exodus-git`, qui ne porte ni `version_code` ni `apk_sha256` — sa
-    liste de pisteurs venait d'un autre build que celui qu'on venait de télécharger, et
-    l'écart de 12 pisteurs se lisait comme une faute de détection alors qu'il n'y en
-    avait pas.
-
-    D'où l'ordre de préférence : un `version_code` identique d'abord — c'est la seule
-    identité de build dont on dispose des deux côtés — puis `exodus-web`, seule source à
-    le porter, et `exodus-git` en dernier recours. La base retenue est annoncée, parce
-    qu'une comparaison dont on ignore la solidité ne vaut rien.
+    The same `version_name` does not guarantee the same binary, so the basis of the
+    comparison is always printed.
     """
-    même_version = [row for row in store.read(SNAPSHOT_ROOT, entry.handle)
+    same_version = [row for row in store.read(SNAPSHOT_ROOT, entry.handle)
                     if row["source"].startswith("exodus")
                     and row["version_name"] == snap.version_name]
-    if not même_version:
-        print(f"\ncomparaison impossible : aucun snapshot Exodus en version "
-              f"{snap.version_name}", file=sys.stderr)
+    if not same_version:
+        print(f"\ncannot compare: no Exodus snapshot for version {snap.version_name}",
+              file=sys.stderr)
         return
 
-    reference, base = _reference(même_version, snap)
+    reference, basis = _reference(same_version, snap)
     delta = diff.build_delta(reference, snap.to_dict())
-    print(f"\nidentité du binaire : {base}", file=sys.stderr)
-    print(f"\ncomparaison avec {reference['source']} "
-          f"({reference.get('provenance_ref')}) en version {snap.version_name} :")
+    print(f"\nbinary identity: {basis}", file=sys.stderr)
+    print(f"\ncomparison with {reference['source']} "
+          f"({reference.get('provenance_ref')}) for version {snap.version_name}:")
     for line in render.delta(delta):
         print(line)
-    verdict = ("identiques" if not delta["permissions"]["added"]
-               and not delta["permissions"]["removed"] else "DIVERGENTES")
-    print(f"  permissions {verdict} — c'est le critère : elles sont lues du manifeste "
-          f"des deux côtés.")
+    differs = delta["permissions"]["added"] or delta["permissions"]["removed"]
+    print(f"  permissions {'DIFFERENT' if differs else 'identical'} — this is the "
+          "criterion: both sides read them from the manifest.")
 
 
 def _now() -> str:
-    from datetime import datetime, timezone
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-# --------------------------------------------------------------------- project
+# -------------------------------------------------------------------- project
 
 def cmd_project(args) -> int:
-    """Dérive les fiches `compare/*.json` du site depuis le store.
+    """Update the site's `compare/*.json` files from the store.
 
-    Cette commande écrit **chez quelqu'un d'autre**, et chez celui-là même dont on a lu
-    l'histoire pour construire le store. Trois conséquences dans le code.
-
-    1. **Elle n'écrit que dans un checkout local et ne commit jamais.** La validation
-       promise par le design est un `git diff` lu par un humain ; la commande finit donc
-       en le rappelant, et rien d'autre ne part vers le site.
-    2. **Une fiche n'est pas réécrite, elle est complétée.** Seuls les quatre champs que
-       le dépôt possède sont remplacés ; l'ordre des clés et tous les autres champs du
-       site survivent. Voir `project.OWNED`.
-    3. **Un fichier identique octet pour octet n'est pas touché.** C'est ce qui rend la
-       projection relançable et, surtout, ce qui rend la revue possible : le diff ne
-       montre que les applications où un fait a bougé.
-
-    La propriété qui valide l'étage : le store vient en majorité du git du site, donc
-    projeter doit rendre ces fiches-là **inchangées**. Toute fiche qui bouge est soit une
-    correction réelle, soit un défaut de la projection — et dans les deux cas ça se lit.
+    The site is another repository, so this only edits a local checkout and never commits:
+    a human reviews the `git diff`. To keep that diff readable, only the fields listed in
+    `project.OWNED` are replaced and identical files are left untouched.
     """
     entries = _select(corpus.load(CORPUS_PATH), args.app, args.all)
     out = args.out or (args.site_repo / corpus.COMPARE_RELDIR)
     if not out.is_dir():
-        return _err(f"répertoire de sortie introuvable : {out}")
+        return _err(f"output directory not found: {out}")
 
     report = runreport.new("project", {"app": args.app, "all": args.all,
                                        "write": args.write, "out": str(out),
@@ -584,158 +539,142 @@ def cmd_project(args) -> int:
 
     for entry in entries:
         totals["apps"] += 1
-        série = diff.series(SNAPSHOT_ROOT, entry.handle, RETRACTIONS)
-        fields, refus = project.projection(série)
-        if refus:
-            totals[refus] += 1
-            runreport.add_app(report, entry.slug, entry.handle, refus,
-                              detail=_MOTIFS[refus])
+        series = diff.series(SNAPSHOT_ROOT, entry.handle, RETRACTIONS)
+        fields, refusal = project.projection(series)
+        if refusal:
+            totals[refusal] += 1
+            runreport.add_app(report, entry.slug, entry.handle, refusal,
+                              detail=_REASONS[refusal])
             continue
 
-        fichiers = []
-        for slug in [entry.slug, *entry.aliases]:
-            # Deux slugs peuvent porter le même paquet — alibaba et aliexpress. Le store
-            # est clé par handle, donc une seule série alimente les deux fiches ; n'en
-            # écrire qu'une laisserait l'autre dériver sans que rien ne le signale.
-            totals["files"] += 1
-            fichiers.append(_project_one(out / f"{slug}.json", entry, fields, args,
-                                         totals, série))
+        # Two slugs can share one package: the same series feeds every file.
+        slugs = [entry.slug, *entry.aliases]
+        totals["files"] += len(slugs)
+        files = [_project_one(out / f"{slug}.json", entry, fields, args, totals, series)
+                 for slug in slugs]
 
         runreport.add_app(report, entry.slug, entry.handle,
-                          "changed" if any(f["status"] == "changed" for f in fichiers)
+                          "changed" if any(f["status"] == "changed" for f in files)
                           else "unchanged",
-                          version=fields["version"], files=fichiers)
+                          version=fields["version"], files=files)
 
     path = runreport.finish(report, totals, RUNS_ROOT, args.write)
-    print(f"{totals['apps']} app(s) | {totals['files']} fiche(s) | "
-          f"{totals['changed']} à changer | {totals['unchanged']} inchangée(s) | "
-          f"{totals['no_snapshot']} sans snapshot | "
-          f"{totals['trackers_not_analyzed']} sans analyse de pisteurs | "
-          f"{totals['site_ahead']} site en avance | "
-          f"{totals['held_removals']} retrait(s) de pisteur retenu(s) | "
-          f"{totals['errors']} erreur(s)",
+    print(f"{totals['apps']} app(s) | {totals['files']} file(s) | "
+          f"{totals['changed']} to change | {totals['unchanged']} unchanged | "
+          f"{totals['no_snapshot']} without snapshot | "
+          f"{totals['trackers_not_analyzed']} without tracker analysis | "
+          f"{totals['site_ahead']} site ahead | "
+          f"{totals['held_removals']} tracker removal(s) held | "
+          f"{totals['errors']} error(s)",
           file=sys.stderr)
     if args.write:
-        print(f"écrit : {totals['written']} fiche(s) dans {out}", file=sys.stderr)
+        print(f"written: {totals['written']} file(s) in {out}", file=sys.stderr)
     else:
-        print("dry-run — relancer avec --write pour écrire", file=sys.stderr)
+        _dry_run_notice()
     if path:
-        print(f"rapport : {path}", file=sys.stderr)
-    # La projection ne commit pas et ne poussera jamais : c'est ici que la validation
-    # humaine promise par le design commence.
-    print(f"\nrevue avant tout commit :\n  git -C {args.site_repo} diff --stat -- "
+        print(f"report: {path}", file=sys.stderr)
+    print(f"\nreview before any commit:\n  git -C {args.site_repo} diff --stat -- "
           f"{corpus.COMPARE_RELDIR}", file=sys.stderr)
     return 0
 
 
-_MOTIFS = {
-    "no_snapshot": "aucun snapshot dans le store",
-    "trackers_not_analyzed": ("le dernier point n'a pas cherché de pisteurs — publier sa "
-                              "liste vide écrirait « aucun pisteur » sur la fiche"),
+_REASONS = {
+    "no_snapshot": "no snapshot in the store",
+    "trackers_not_analyzed": ("the latest point did not search for trackers — publishing "
+                              "its empty list would claim the application has none"),
 }
 
 
 def _project_one(path: Path, entry, fields: dict, args, totals: dict,
-                 série: list[dict]) -> dict:
-    """Une fiche : lecture, fusion, comparaison octet à octet, écriture éventuelle."""
-    ligne = {"file": path.name, "status": "changed"}
+                 series: list[dict]) -> dict:
+    """Merge the fields into one site file, write it if its bytes change, report on it."""
+    result = {"file": path.name, "status": "changed"}
     try:
         existing = json.loads(path.read_text("utf-8")) if path.exists() else None
     except json.JSONDecodeError as exc:
         totals["errors"] += 1
-        return {**ligne, "status": "error", "detail": f"fiche illisible : {exc}"}
+        return {**result, "status": "error", "detail": f"unreadable file: {exc}"}
 
-    fields, retenus = project.hold_removals(
-        existing, fields, série, signatures.retracted_ids(entry.handle, RETRACTIONS))
-    if retenus:
-        totals["held_removals"] += len(retenus)
-        print(f"  · {path.name} : {len(retenus)} pisteur(s) gardé(s) sur la fiche — "
-              f"leur dernière présence connue n'a pas été mesurée avec le catalogue "
-              f"d'aujourd'hui, leur absence n'est donc pas comparable {retenus}",
+    fields, held = project.hold_removals(
+        existing, fields, series, signatures.retracted_ids(entry.handle, RETRACTIONS))
+    if held:
+        totals["held_removals"] += len(held)
+        print(f"  · {path.name}: {len(held)} tracker(s) kept — their absence is not "
+              f"comparable with the snapshot that last carried them {held}",
               file=sys.stderr)
 
     if project.site_ahead(existing, fields) and not args.force:
         totals["site_ahead"] += 1
-        return {**ligne, "status": "site_ahead",
-                "detail": (f"la fiche porte {existing['report_date']}, plus récent que "
-                           f"{fields['report_date']} — le site a été mis à jour depuis "
-                           f"notre dernier backfill")}
+        return {**result, "status": "site_ahead",
+                "detail": (f"the site file is dated {existing['report_date']}, later than "
+                           f"{fields['report_date']} — the site was updated after our "
+                           "last backfill")}
 
-    texte = project.dumps(project.apply_to(existing, entry.app_name, entry.handle, fields))
-    if existing is not None and texte == path.read_text("utf-8"):
+    text = project.dumps(project.apply_to(existing, entry.app_name, entry.handle, fields))
+    if existing is not None and text == path.read_text("utf-8"):
         totals["unchanged"] += 1
-        return {**ligne, "status": "unchanged"}
+        return {**result, "status": "unchanged"}
 
     totals["changed"] += 1
-    mouvements = project.changes(existing, fields)
+    changes = project.changes(existing, fields)
     print(json.dumps({"file": path.name, "handle": entry.handle,
-                      "created": existing is None, **mouvements},
+                      "created": existing is None, **changes},
                      ensure_ascii=False, sort_keys=True))
     if args.write:
-        path.write_text(texte, "utf-8")
+        path.write_text(text, "utf-8")
         totals["written"] += 1
-    return {**ligne, "changes": mouvements, "created": existing is None}
+    return {**result, "changes": changes, "created": existing is None}
 
 
-# ---------------------------------------------------------------------- export
+# --------------------------------------------------------------------- export
 
-_SOURCES_MANQUANTES = (
-    "document(s) de corpus absent(s) : {noms}. Le dataset est une jointure, pas une "
-    "mesure : sans eux les tranches par application seraient vides sans que rien ne le "
-    "dise. Lancer d'abord `apklab endpoints --write`, `apklab keys --write`, "
-    "`apklab candidates --write`."
+_MISSING_SOURCES = (
+    "missing corpus document(s): {names}. The dataset is a join: without them the slices "
+    "of each application would be silently empty. First run `apklab endpoints --write`, "
+    "`apklab keys --write`, `apklab candidates --write`."
 )
 
 
-def _dans_le_depot(path: Path) -> bool:
-    """Le chemin de sortie est-il sous le dépôt privé ?
+def _corpus_documents() -> tuple[dict[str, list[dict]] | None, str | None]:
+    """Rows of the three corpus documents, or an error if any is missing.
 
-    `relative_to` lève sur un chemin extérieur, ce qui est exactement la question posée.
+    An empty slice would read as "this application contacts nobody".
     """
-    try:
-        path.resolve().relative_to(ROOT.resolve())
-        return True
-    except ValueError:
-        return False
+    sources = {"hosts": ENDPOINTS_PATH, "accounts": KEYS_PATH, "candidates": CANDIDATES_PATH}
+    missing = [path.name for path in sources.values() if not path.exists()]
+    if missing:
+        return None, _MISSING_SOURCES.format(names=", ".join(missing))
+    return {key: json.loads(path.read_text("utf-8")).get(key) or []
+            for key, path in sources.items()}, None
+
+
+def _app_document(entry, series: list[dict], documents: dict[str, list[dict]]) -> dict:
+    """The private dataset document of one application."""
+    slices = {key: export.slice_for(entry.handle, rows) for key, rows in documents.items()}
+    return export.app_document(
+        entry, series, diff.deltas_for(SNAPSHOT_ROOT, entry.handle, RETRACTIONS), **slices)
+
+
+def _inside_repo(path: Path) -> bool:
+    return path.resolve().is_relative_to(ROOT.resolve())
 
 
 def cmd_export(args) -> int:
-    """Assemble le dataset dérivé : un document par application, plus un manifeste.
+    """Build the private dataset: one document per application, plus a manifest.
 
-    Ce que produit cette commande n'existe nulle part ailleurs dans le dépôt. Le store
-    est clé par handle et ne connaît ni les hôtes ni les comptes SDK ; les trois
-    documents de corpus traversent les applications et ne savent pas raconter une seule.
-    L'export fait la jointure, et c'est tout ce qu'il fait — aucun chiffre n'y est
-    recalculé, chacun se retrouve à l'identique dans le document dont il vient.
-
-    Deux gardes, dans cet ordre.
-
-    1. **La sortie reste dans le dépôt privé.** Décision 12. `../reboot` est un dépôt
-       public : y écrire ne serait pas une projection mais une publication, et ce n'est
-       pas à cette commande de la décider. `--allow-outside` existe pour le jour où ce
-       choix sera fait, explicitement, sous-ensemble par sous-ensemble.
-    2. **Un document de corpus absent arrête la commande.** Une tranche vide se lirait
-       comme « cette application ne parle à personne », ce qui est faux et indétectable.
-
-    Un document identique octet pour octet n'est pas réécrit : le `git diff` du dépôt ne
-    montre que les applications où un fait a bougé, comme pour `project`.
+    A pure join: no figure is recomputed here. The dataset is not published, so writing
+    outside the data repository requires --allow-outside.
     """
     entries = _select(corpus.load(CORPUS_PATH), args.app, args.all)
     out = args.out or DIST_ROOT
 
-    if not _dans_le_depot(out) and not args.allow_outside:
-        return _err(f"sortie hors du dépôt privé : {out}. Le dataset n'est pas publié "
-                    "(décision 12) — relancer avec --allow-outside pour l'écrire "
-                    "quand même, en sachant où il part.")
+    if not _inside_repo(out) and not args.allow_outside:
+        return _err(f"output outside the private repository: {out}. The dataset is not "
+                    "published — use --allow-outside to write it there anyway.")
 
-    manquants = [p.name for p in (ENDPOINTS_PATH, KEYS_PATH, CANDIDATES_PATH)
-                 if not p.exists()]
-    if manquants:
-        return _err(_SOURCES_MANQUANTES.format(noms=", ".join(manquants)))
-
-    hosts = json.loads(ENDPOINTS_PATH.read_text("utf-8")).get("hosts") or []
-    accounts = json.loads(KEYS_PATH.read_text("utf-8")).get("accounts") or []
-    cands = json.loads(CANDIDATES_PATH.read_text("utf-8")).get("candidates") or []
+    documents, error = _corpus_documents()
+    if error:
+        return _err(error)
 
     report = runreport.new("export", {"app": args.app, "all": args.all,
                                       "write": args.write, "out": str(out),
@@ -747,79 +686,76 @@ def cmd_export(args) -> int:
 
     for entry in entries:
         totals["apps"] += 1
-        série = diff.series(SNAPSHOT_ROOT, entry.handle, RETRACTIONS)
-        if not série:
+        series = diff.series(SNAPSHOT_ROOT, entry.handle, RETRACTIONS)
+        if not series:
             totals["no_snapshot"] += 1
             skipped.append({"slug": entry.slug, "handle": entry.handle,
                             "reason": "no_snapshot"})
             runreport.add_app(report, entry.slug, entry.handle, "no_snapshot",
-                              detail=_MOTIFS["no_snapshot"])
+                              detail=_REASONS["no_snapshot"])
             continue
 
-        doc = export.app_document(
-            entry, série, diff.deltas_for(SNAPSHOT_ROOT, entry.handle, RETRACTIONS),
-            hosts=export.slice_for(entry.handle, hosts),
-            accounts=export.slice_for(entry.handle, accounts),
-            candidates=export.slice_for(entry.handle, cands))
-
+        doc = _app_document(entry, series, documents)
         relpath = f"{export.APPS_RELDIR}/{entry.slug}.json"
         index.append(export.index_entry(doc, relpath))
         totals["files"] += 1
-        statut = _export_one(out / relpath, doc, args, totals)
-        runreport.add_app(report, entry.slug, entry.handle, statut,
+        status = _export_one(out / relpath, doc, args, totals)
+        runreport.add_app(report, entry.slug, entry.handle, status,
                           version=(doc["latest"] or {}).get("version_name"),
                           counts=doc["counts"])
 
-    doc = export.manifest(generated_at=_now(),
-                          sources=[export.digest(p) for p in
-                                   (ENDPOINTS_PATH, KEYS_PATH, CANDIDATES_PATH)],
-                          apps=index, skipped=skipped)
-    print(export.dumps(doc), end="")
-
+    manifest = export.manifest(generated_at=_now(),
+                               sources=[export.digest(p) for p in
+                                        (ENDPOINTS_PATH, KEYS_PATH, CANDIDATES_PATH)],
+                               apps=index, skipped=skipped)
+    manifest_text = export.dumps(manifest)
+    print(manifest_text, end="")
     if args.write:
-        (out / export.MANIFEST_NAME).parent.mkdir(parents=True, exist_ok=True)
-        (out / export.MANIFEST_NAME).write_text(export.dumps(doc), "utf-8")
+        _write_text(out / export.MANIFEST_NAME, manifest_text)
 
     print(f"{totals['apps']} app(s) | {totals['files']} document(s) | "
-          f"{totals['written']} écrit(s) | {totals['unchanged']} inchangé(s) | "
-          f"{totals['no_snapshot']} sans snapshot | {totals['errors']} erreur(s)",
+          f"{totals['written']} written | {totals['unchanged']} unchanged | "
+          f"{totals['no_snapshot']} without snapshot | {totals['errors']} error(s)",
           file=sys.stderr)
-    print("  " + ", ".join(f"{n} {k}" for k, n in doc["totals"].items()),
+    print("  " + ", ".join(f"{n} {k}" for k, n in manifest["totals"].items()),
           file=sys.stderr)
     if args.write:
-        print(f"écrit : {_court(out)} — dataset privé, décision 12", file=sys.stderr)
+        print(f"written: {_shorten(out)} — private dataset, do not publish", file=sys.stderr)
     else:
-        print("dry-run — relancer avec --write pour écrire", file=sys.stderr)
+        _dry_run_notice()
     path = runreport.finish(report, totals, RUNS_ROOT, args.write)
     if path:
-        print(f"rapport : {path}", file=sys.stderr)
+        print(f"report: {path}", file=sys.stderr)
     return 0
 
 
 def _export_one(path: Path, doc: dict, args, totals: dict) -> str:
-    """Un document : comparaison octet à octet, écriture éventuelle."""
-    texte = export.dumps(doc)
-    if path.exists() and path.read_text("utf-8") == texte:
+    return _write_if_changed(path, export.dumps(doc), args.write, totals)
+
+
+def _write_if_changed(path: Path, text: str, write: bool, totals: dict) -> str:
+    """Write a document only if its bytes differ, and return its status."""
+    if path.exists() and path.read_text("utf-8") == text:
         totals["unchanged"] += 1
         return "unchanged"
-    if args.write:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(texte, "utf-8")
+    if write:
+        _write_text(path, text)
         totals["written"] += 1
     return "changed"
 
 
-# --------------------------------------------------------------------- publish
+def _write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, "utf-8")
 
-def _depot_git_tiers(path: Path) -> Path | None:
-    """Le dépôt git qui contiendrait cette sortie, s'il en existe un autre que celui-ci.
 
-    `publish` a vocation à écrire hors du dépôt privé — c'est la différence avec
-    `export`, et la garde ne peut donc pas être la même. Ce qu'il faut empêcher a changé
-    de nature : non plus la sortie du dataset, mais son entrée dans un dépôt versionné.
-    Écrire dans `../reboot` mettrait la projection sous git, où elle serait committée
-    puis diffusée à chaque passe, alors que le site la reconstruit à chaque build depuis
-    le dépôt de fichiers du serveur. Un répertoire nu, hors git, est la seule cible.
+# -------------------------------------------------------------------- publish
+
+def _foreign_git_repo(path: Path) -> Path | None:
+    """The git repository, other than this one, that contains the path.
+
+    The site rebuilds the projection from the server's file drop at every build, so it
+    must never be committed there.
     """
     for parent in [path.resolve(), *path.resolve().parents]:
         if (parent / ".git").exists() and parent != ROOT.resolve():
@@ -828,37 +764,23 @@ def _depot_git_tiers(path: Path) -> Path | None:
 
 
 def cmd_publish(args) -> int:
-    """Écrit la projection publique du dataset : la réduction, et le manifeste qui l'indexe.
+    """Write the public projection of the dataset, with the hash of each document.
 
-    Ce que cette commande retire est documenté dans `publish.py`, champ par champ. Ce
-    qu'elle ajoute est l'empreinte de chaque document dans le manifeste : la projection
-    traverse un réseau et se fait recopier par un script qui ne l'a pas produite, là où
-    le dataset privé ne quitte jamais le disque qui l'a écrit.
-
-    Elle dérive de `export`, pas du store : la jointure se fait une fois. Un chiffre qui
-    divergerait entre la fiche du site et cette projection serait alors un bug visible,
-    et non deux vérités pour un seul fait.
-
-    Rien d'irréversible ici — la sortie est un répertoire de travail. Ce qui engage est
-    le geste suivant, la dépose sur le serveur, et il reste manuel.
+    `publish.py` documents what is left out. The output is only a working directory:
+    putting it on the server stays a manual step.
     """
     entries = _select(corpus.load(CORPUS_PATH), args.app, args.all)
     out = args.out or PUBLIC_ROOT
 
-    tiers = _depot_git_tiers(out)
-    if tiers:
-        return _err(f"sortie sous un dépôt git tiers : {tiers}. La projection publique "
-                    "n'est pas versionnée — le site la reconstruit à chaque build depuis "
-                    "le dépôt de fichiers du serveur. Viser un répertoire hors git.")
+    foreign_repo = _foreign_git_repo(out)
+    if foreign_repo:
+        return _err(f"output inside another git repository: {foreign_repo}. The public "
+                    "projection is not versioned: the site rebuilds it from the server's "
+                    "file drop. Choose a directory outside git.")
 
-    manquants = [p.name for p in (ENDPOINTS_PATH, KEYS_PATH, CANDIDATES_PATH)
-                 if not p.exists()]
-    if manquants:
-        return _err(_SOURCES_MANQUANTES.format(noms=", ".join(manquants)))
-
-    hosts = json.loads(ENDPOINTS_PATH.read_text("utf-8")).get("hosts") or []
-    accounts = json.loads(KEYS_PATH.read_text("utf-8")).get("accounts") or []
-    cands = json.loads(CANDIDATES_PATH.read_text("utf-8")).get("candidates") or []
+    documents, error = _corpus_documents()
+    if error:
+        return _err(error)
 
     totals = {"apps": 0, "files": 0, "written": 0, "unchanged": 0, "no_snapshot": 0,
               "empty": 0}
@@ -867,127 +789,100 @@ def cmd_publish(args) -> int:
 
     for entry in entries:
         totals["apps"] += 1
-        série = diff.series(SNAPSHOT_ROOT, entry.handle, RETRACTIONS)
-        if not série:
+        series = diff.series(SNAPSHOT_ROOT, entry.handle, RETRACTIONS)
+        if not series:
             totals["no_snapshot"] += 1
             continue
 
-        privé = export.app_document(
-            entry, série, diff.deltas_for(SNAPSHOT_ROOT, entry.handle, RETRACTIONS),
-            hosts=export.slice_for(entry.handle, hosts),
-            accounts=export.slice_for(entry.handle, accounts),
-            candidates=export.slice_for(entry.handle, cands))
-        doc = publish.public_document(privé)
-        catalog_version = série[-1].get("catalog_version") or catalog_version
+        doc = publish.public_document(_app_document(entry, series, documents))
+        catalog_version = series[-1].get("catalog_version") or catalog_version
 
-        # Une application dont il ne reste rien après réduction n'est pas publiée. Le
-        # cas est fréquent et normal : 113 des 130 applications du corpus n'ont qu'un
-        # rapport Exodus derrière elles, dont le site porte déjà tout le contenu dans sa
-        # fiche. Publier un document vide ferait croire à une analyse qui n'existe pas.
+        # Common for applications with only an Exodus report, which the site already
+        # shows. An empty document would suggest an analysis that does not exist.
         if not doc["static"] and not doc["deltas"] and not doc["endpoints"]["hosts"]:
             totals["empty"] += 1
             continue
 
-        texte = publish.dumps(doc)
+        text = publish.dumps(doc)
         relpath = f"{publish.APPS_RELDIR}/{entry.slug}.json"
-        index.append(publish.index_entry(doc, relpath, texte))
+        index.append(publish.index_entry(doc, relpath, text))
         totals["files"] += 1
-        cible = out / relpath
-        if cible.exists() and cible.read_text("utf-8") == texte:
-            totals["unchanged"] += 1
-        elif args.write:
-            cible.parent.mkdir(parents=True, exist_ok=True)
-            cible.write_text(texte, "utf-8")
-            totals["written"] += 1
+        _write_if_changed(out / relpath, text, args.write, totals)
 
-    doc = publish.manifest(generated_at=_now(), apps=index,
-                           catalog_version=catalog_version)
-    print(publish.dumps(doc), end="")
-
+    manifest_text = publish.dumps(publish.manifest(generated_at=_now(), apps=index,
+                                                   catalog_version=catalog_version))
+    print(manifest_text, end="")
     if args.write:
-        (out / publish.MANIFEST_NAME).parent.mkdir(parents=True, exist_ok=True)
-        (out / publish.MANIFEST_NAME).write_text(publish.dumps(doc), "utf-8")
+        _write_text(out / publish.MANIFEST_NAME, manifest_text)
 
-    print(f"{totals['apps']} app(s) | {totals['files']} publiable(s) | "
-          f"{totals['written']} écrit(s) | {totals['unchanged']} inchangé(s) | "
-          f"{totals['no_snapshot']} sans snapshot | {totals['empty']} sans rien à dire",
+    print(f"{totals['apps']} app(s) | {totals['files']} publishable | "
+          f"{totals['written']} written | {totals['unchanged']} unchanged | "
+          f"{totals['no_snapshot']} without snapshot | {totals['empty']} with nothing to say",
           file=sys.stderr)
     if args.write:
-        print(f"écrit : {_court(out)} — projection publique, à déposer à la main",
+        print(f"written: {_shorten(out)} — public projection, to be deployed by hand",
               file=sys.stderr)
     else:
-        print("dry-run — relancer avec --write pour écrire", file=sys.stderr)
+        _dry_run_notice()
     return 0
 
 
-# ------------------------------------------------------------------ signatures
+# ----------------------------------------------------------------- signatures
 
 def cmd_signatures_fetch(args) -> int:
-    """Récupère le catalogue de signatures et le fige dans le dépôt.
+    """Fetch the signature catalog and store it with its version.
 
-    Il est versionné parce qu'un nombre de pisteurs ne veut rien dire sans lui : une
-    analyse d'il y a six mois doit rester rejouable, et un delta de pisteurs entre deux
-    catalogues différents ne dit rien sur l'application.
+    It is versioned because a tracker count means nothing without the catalog behind it.
     """
-    from datetime import date
-
     client = exodusweb.Client(CACHE_ROOT / "exodus", delay=args.delay)
     try:
         raw = client.get(signatures.CATALOG_URL).encode("utf-8")
     except exodusweb.HttpError as exc:
         return _err(str(exc))
 
-    trackers = signatures.parse_catalog(json.loads(raw))
+    payload = json.loads(raw)
+    trackers = signatures.parse_catalog(payload)
     version = signatures.catalog_version(raw, date.today().isoformat())
-    print(f"{len(trackers)} pisteur(s) avec signature de code — {version}")
+    print(f"{len(trackers)} tracker(s) with a code signature — {version}")
 
     if not args.write:
-        print("dry-run — relancer avec --write pour écrire", file=sys.stderr)
+        _dry_run_notice()
         return 0
-    SIGNATURES_PATH.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.loads(raw)
     payload["catalog_version"] = version
-    SIGNATURES_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=1) + "\n",
-                               "utf-8")
-    print(f"écrit : {SIGNATURES_PATH}")
+    _write_text(SIGNATURES_PATH, json.dumps(payload, ensure_ascii=False, indent=1) + "\n")
+    print(f"written: {SIGNATURES_PATH}")
     return 0
 
 
-# ------------------------------------------------------------------------ show
+# ----------------------------------------------------------- corpus documents
+
+_NO_EVIDENCE = "no evidence in {path}: run `apklab analyze` with --write first"
+
+
+def _write_corpus_document(path: Path, doc: dict, write: bool) -> None:
+    if not write:
+        _dry_run_notice()
+        return
+    path.write_text(
+        json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=1) + "\n", "utf-8")
+    print(f"written: {_shorten(path)}", file=sys.stderr)
+
 
 def cmd_candidates(args) -> int:
-    """Les packages qu'aucun catalogue ne connaît, triés par prévalence.
+    """Packages no catalog knows, by prevalence.
 
-    Le catalogue de signatures est obligatoire et sans échappatoire, contrairement à
-    `analyze` qui offre `--without-signatures` : sans lui, les 400 pisteurs connus
-    ressortiraient en candidats et la sortie serait à jeter en entier. Ce n'est pas un
-    résultat dégradé, c'est du bruit pur.
-
-    La sortie standard porte le document complet, l'erreur standard le haut du
-    classement — c'est par là qu'un tri manuel commence, et il n'a pas besoin des
-    échantillons de classes pour choisir quoi regarder.
-
-    Le classement ne montre que le `pending` par défaut : un lot signé n'a plus à être
-    relu, et sans ce filtre la plomberie Google occupe les douze premières lignes à
-    chaque passe. Le document, lui, reste complet — un `rejected` sorti du JSON serait
-    réévalué en `pending` à la passe suivante.
-
-    **Il se replie sur l'éditeur par défaut depuis le 2026-09-14.** Stripe occupait
-    202 lignes, Datadog 71, le 3DS2 d'Adyen 52 — pour une question chacun. Un trieur qui
-    doit lire 202 lignes avant la question suivante ne finit pas la file. `--par package`
-    rend la vue plate, qui reste la bonne pour poser un statut : le document ne connaît
-    que des packages, et le repli n'est qu'un affichage.
+    The catalog is mandatory: without it every known tracker would come out as a
+    candidate. stdout carries the complete document, stderr only the ranking, so that a
+    `rejected` package never leaves the document and comes back as `pending`.
     """
     docs = evidence.load_all(EVIDENCE_ROOT)
     if not docs:
-        return _err(f"aucune preuve dans {EVIDENCE_ROOT} : lancer `apklab analyze` ou "
-                    "`apklab run` avec --write d'abord")
+        return _err(_NO_EVIDENCE.format(path=EVIDENCE_ROOT))
 
-    catalogue = _signatures(False)
-    if catalogue is None:
-        return _err(_SANS_CATALOGUE.format(path=SIGNATURES_PATH))
-    trackers, catalog_version = catalogue
-
+    loaded = _signatures(False)
+    if loaded is None:
+        return _err(_NO_CATALOG.format(path=SIGNATURES_PATH))
+    trackers, catalog_version = loaded
     allowlist = candidates.load_allowlist(ALLOWLIST_PATH)
     host_classes = endpoints.load_classes(HOST_CLASSES_PATH)
     found = candidates.find(docs, trackers, allowlist, min_apps=args.min_apps,
@@ -998,66 +893,60 @@ def cmd_candidates(args) -> int:
                                    catalog_version)
 
     print(json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=1))
-    print(f"{len(docs)} application(s) analysée(s), {len(allowlist)} préfixe(s) bénins, "
-          f"{len(trackers)} pisteur(s) au catalogue", file=sys.stderr)
-    print(f"{len(doc['candidates'])} candidat(s) : "
+    print(f"{len(docs)} application(s) analyzed, {len(allowlist)} benign prefix(es), "
+          f"{len(trackers)} tracker(s) in the catalog", file=sys.stderr)
+    print(f"{len(doc['candidates'])} candidate(s): "
           + ", ".join(f"{n} {k}" for k, n in counts.items() if n), file=sys.stderr)
-    classement = [c for c in doc["candidates"]
-                  if args.status == "all" or c["status"] == args.status]
+    ranking = [c for c in doc["candidates"]
+               if args.status == "all" or c["status"] == args.status]
     if args.status != "all":
-        print(f"classement : {len(classement)} en {args.status}, "
-              f"{len(doc['candidates']) - len(classement)} masqué(s) — `--status all` "
-              "pour tout voir", file=sys.stderr)
-    if args.par == "editeur":
-        editeurs = candidates.par_editeur(classement)
-        print(f"{len(editeurs)} éditeur(s) — `--par package` pour la vue plate",
-              file=sys.stderr)
-        for groupe in editeurs[:args.top]:
-            hosts = ", ".join(groupe["endpoints"][:3]) or "—"
-            voisins = ", ".join(groupe["catalogued_siblings"])
-            paquets = len(groupe["packages"])
-            print(f"  {groupe['app_count']:>3} app(s)  {groupe['racine']:<36} "
-                  f"{paquets:>4} pkg  {groupe['class_count']:>6} classes  {hosts}"
-                  + (f"  [voisin catalogué : {voisins}]" if voisins else ""),
-                  file=sys.stderr)
+        print(f"ranking: {len(ranking)} {args.status}, "
+              f"{len(doc['candidates']) - len(ranking)} hidden — `--status all` "
+              "to see everything", file=sys.stderr)
+    if args.by == "vendor":
+        _print_vendor_ranking(candidates.by_vendor(ranking), args.top)
     else:
-        for candidate in classement[:args.top]:
-            hosts = ", ".join(candidate["endpoints"][:3]) or "—"
-            voisins = ", ".join(candidate.get("catalogued_siblings") or [])
-            print(f"  {candidate['app_count']:>3} app(s)  {candidate['package']:<44} "
-                  f"{candidate['class_count']:>5} classes  {hosts}"
-                  + (f"  [voisin catalogué : {voisins}]" if voisins else ""),
-                  file=sys.stderr)
+        _print_package_ranking(ranking[:args.top])
 
-    if args.write:
-        CANDIDATES_PATH.write_text(
-            json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=1) + "\n", "utf-8")
-        print(f"écrit : {_court(CANDIDATES_PATH)}", file=sys.stderr)
-    else:
-        print("dry-run — relancer avec --write pour écrire", file=sys.stderr)
+    _write_corpus_document(CANDIDATES_PATH, doc, args.write)
     return 0
 
 
+def _print_vendor_ranking(vendors: list[dict], top: int) -> None:
+    print(f"{len(vendors)} vendor(s) — `--by package` for the flat view", file=sys.stderr)
+    for vendor in vendors[:top]:
+        print(f"  {vendor['app_count']:>3} app(s)  {vendor['root']:<36} "
+              f"{len(vendor['packages']):>4} pkg  {vendor['class_count']:>6} classes  "
+              f"{_hosts_and_siblings(vendor)}", file=sys.stderr)
+
+
+def _print_package_ranking(ranking: list[dict]) -> None:
+    for candidate in ranking:
+        print(f"  {candidate['app_count']:>3} app(s)  {candidate['package']:<44} "
+              f"{candidate['class_count']:>5} classes  {_hosts_and_siblings(candidate)}",
+              file=sys.stderr)
+
+
+def _hosts_and_siblings(row: dict) -> str:
+    hosts = ", ".join(row["endpoints"][:3]) or "—"
+    siblings = ", ".join(row.get("catalogued_siblings") or [])
+    return hosts + (f"  [catalogued sibling: {siblings}]" if siblings else "")
+
+
 def cmd_endpoints(args) -> int:
-    """Les hôtes du corpus, classés, les plus répandus d'abord.
+    """Classified hosts of the corpus, most widespread first.
 
-    Ne touche ni réseau ni binaire : tout est déjà dans les preuves écrites par
-    `analyze` et `run`. Une passe coûte une seconde, ce qui est la raison pour laquelle
-    la classification vit ici et non dans l'analyse — la table de classement se cure
-    tous les jours, et rejouer onze APK à chaque correction serait absurde.
-
-    Seuls les hôtes classés `endpoint` et non premier parti sont un fait publiable. Les
-    autres classes restent dans le document : un tri qui jette ne peut plus être
-    contesté, et c'est le contraire de ce que ce dataset doit permettre.
+    Reads only stored evidence, so a change to the class table is checked in seconds.
+    Only third-party `endpoint` hosts are publishable; the other classes stay in the
+    document so that the classification can be challenged.
     """
     docs = evidence.load_all(EVIDENCE_ROOT)
     if not docs:
-        return _err(f"aucune preuve dans {EVIDENCE_ROOT} : lancer `apklab analyze` ou "
-                    "`apklab run` avec --write d'abord")
+        return _err(_NO_EVIDENCE.format(path=EVIDENCE_ROOT))
 
     table = endpoints.load_classes(HOST_CLASSES_PATH)
     hosts = endpoints.collect(docs, table)
-    tiers = endpoints.third_party(hosts)
+    third_party = endpoints.third_party(hosts)
     tally = endpoints.counts(hosts)
     kept = [h for h in hosts if h["class"] == args.only] if args.only else hosts
 
@@ -1069,39 +958,27 @@ def cmd_endpoints(args) -> int:
     }
     print(json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=1))
 
-    print(f"{len(docs)} application(s), {len(hosts)} hôte(s) distinct(s), "
-          f"{len(table)} classement(s) manuel(s)", file=sys.stderr)
+    print(f"{len(docs)} application(s), {len(hosts)} distinct host(s), "
+          f"{len(table)} manual classification(s)", file=sys.stderr)
     print("  " + ", ".join(f"{n} {k}" for k, n in tally.items() if n), file=sys.stderr)
-    print(f"{len(tiers)} endpoint(s) tiers publiables", file=sys.stderr)
-    for host in (kept if args.only else tiers)[:args.top]:
+    print(f"{len(third_party)} publishable third-party endpoint(s)", file=sys.stderr)
+    for host in (kept if args.only else third_party)[:args.top]:
         owner = ", ".join(host["owner_packages"][:2]) or "—"
         print(f"  {host['app_count']:>3} app(s)  {host['host']:<46} {owner}",
               file=sys.stderr)
 
-    if args.write:
-        ENDPOINTS_PATH.write_text(
-            json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=1) + "\n", "utf-8")
-        print(f"écrit : {_court(ENDPOINTS_PATH)}", file=sys.stderr)
-    else:
-        print("dry-run — relancer avec --write pour écrire", file=sys.stderr)
+    _write_corpus_document(ENDPOINTS_PATH, doc, args.write)
     return 0
 
 
 def cmd_keys(args) -> int:
-    """Les identifiants de compte SDK du corpus, les plus répandus d'abord.
+    """SDK account identifiers of the corpus, most widespread first.
 
-    Ne touche ni réseau ni binaire : les identifiants sont déjà tronqués dans les
-    preuves écrites par `analyze` et `run`, et cette commande ne voit jamais une clé
-    entière.
-
-    Le compte d'applications est ce qui donne son sens à la sortie : un identifiant
-    présent dans deux applications sans rapport n'est pas le compte d'un éditeur mais
-    la valeur par défaut d'une bibliothèque.
+    Secrets are already truncated in the evidence: this command never sees a full key.
     """
     docs = evidence.load_all(EVIDENCE_ROOT)
     if not docs:
-        return _err(f"aucune preuve dans {EVIDENCE_ROOT} : lancer `apklab analyze` ou "
-                    "`apklab run` avec --write d'abord")
+        return _err(_NO_EVIDENCE.format(path=EVIDENCE_ROOT))
 
     found = keys.collect(docs)
     if args.only_shared:
@@ -1109,38 +986,30 @@ def cmd_keys(args) -> int:
     doc = {"generated_at": _now(), "app_count": len(docs), "accounts": found}
     print(json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=1))
 
-    partages = [f for f in found if f["shared"]]
-    print(f"{len(docs)} application(s), {len(found)} identifiant(s) de compte, "
-          f"{len(partages)} partagé(s) entre applications", file=sys.stderr)
-    for entry in found[:args.top]:
-        shown = entry.get("value") or f"{entry['value_prefix']}… ({entry['value_sha256']})"
-        marque = "  ⚠ partagé — valeur par défaut d'une bibliothèque ?" if entry["shared"] else ""
-        print(f"  {entry['app_count']:>3} app(s)  {entry['label']:<38} {shown}{marque}",
-              file=sys.stderr)
+    shared_count = sum(1 for f in found if f["shared"])
+    print(f"{len(docs)} application(s), {len(found)} account identifier(s), "
+          f"{shared_count} shared between applications", file=sys.stderr)
+    for account in found[:args.top]:
+        # Unrelated vendors do not share an account.
+        mark = "  ⚠ shared — a library's default value?" if account["shared"] else ""
+        print(f"  {account['app_count']:>3} app(s)  {account['label']:<38} "
+              f"{_shown_value(account)}{mark}", file=sys.stderr)
 
-    if args.write:
-        KEYS_PATH.write_text(
-            json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=1) + "\n", "utf-8")
-        print(f"écrit : {_court(KEYS_PATH)}", file=sys.stderr)
-    else:
-        print("dry-run — relancer avec --write pour écrire", file=sys.stderr)
+    _write_corpus_document(KEYS_PATH, doc, args.write)
     return 0
 
 
-def cmd_show(args) -> int:
-    """Lecture humaine de ce qui est déjà sur le disque. N'écrit rien, jamais.
+# ----------------------------------------------------------------------- show
 
-    Toutes les autres commandes sortent du JSONL, seul format sur lequel on peut
-    rejouer un calcul. Aucune ne permet de *voir* une série : c'est ce qui manquait pour
-    valider une itération à l'œil au lieu de faire confiance aux tests.
-    """
+def cmd_show(args) -> int:
+    """Human-readable view of the stored series. Never writes."""
     entries = _select(corpus.load(CORPUS_PATH), args.app, args.all)
 
     if args.app:
         entry = entries[0]
         series = diff.series(SNAPSHOT_ROOT, entry.handle, RETRACTIONS)
         if not series:
-            print(f"{entry.slug} — aucun snapshot")
+            print(f"{entry.slug} — no snapshot")
             return 0
         print(render.header(series))
         print()
@@ -1158,7 +1027,7 @@ def cmd_show(args) -> int:
     return 0
 
 
-# -------------------------------------------------------------------- validate
+# ------------------------------------------------------------------- validate
 
 def cmd_validate(args) -> int:
     import jsonschema
@@ -1173,51 +1042,51 @@ def cmd_validate(args) -> int:
             lines += 1
             for err in validator.iter_errors(json.loads(line)):
                 errors += 1
-                loc = "/".join(str(p) for p in err.absolute_path) or "(racine)"
-                print(f"{path.name}:{n} {loc} : {err.message}", file=sys.stderr)
-    print(f"{lines} snapshot(s) validé(s), {errors} erreur(s)")
+                loc = "/".join(str(p) for p in err.absolute_path) or "(root)"
+                print(f"{path.name}:{n} {loc}: {err.message}", file=sys.stderr)
+    print(f"{lines} snapshot(s) validated, {errors} error(s)")
     return 1 if errors else 0
 
 
-# ------------------------------------------------------------------------ main
+# ----------------------------------------------------------------------- main
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="apklab", description=__doc__)
     parser.add_argument("--site-repo", type=Path, default=DEFAULT_SITE_REPO,
-                        help="checkout du dépôt du site (défaut : ../reboot)")
+                        help="checkout of the site repository (default: ../reboot)")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_corpus = sub.add_parser("corpus", help="corpus des applications suivies")
+    p_corpus = sub.add_parser("corpus", help="corpus of tracked applications")
     corpus_sub = p_corpus.add_subparsers(dest="corpus_command", required=True)
-    p_seed = corpus_sub.add_parser("seed", help="reconstruire corpus.json depuis le site")
+    p_seed = corpus_sub.add_parser("seed", help="rebuild corpus.json from the site")
     p_seed.add_argument("--write", action="store_true")
     p_seed.set_defaults(func=cmd_corpus_seed)
-    corpus_sub.add_parser("list", help="lister le corpus").set_defaults(func=cmd_corpus_list)
+    corpus_sub.add_parser("list", help="list the corpus").set_defaults(func=cmd_corpus_list)
 
-    p_bg = sub.add_parser("backfill-git", help="snapshots depuis l'historique git du site")
+    p_bg = sub.add_parser("backfill-git", help="snapshots from the site's git history")
     _scope(p_bg)
     p_bg.set_defaults(func=cmd_backfill_git)
 
-    p_be = sub.add_parser("backfill-exodus", help="snapshots depuis les rapports Exodus")
+    p_be = sub.add_parser("backfill-exodus", help="snapshots from Exodus reports")
     _scope(p_be)
     p_be.add_argument("--delay", type=float, default=exodusweb.DEFAULT_DELAY,
-                      help="délai entre deux requêtes, en secondes "
-                           f"(défaut : {exodusweb.DEFAULT_DELAY})")
+                      help="delay between two requests, in seconds "
+                           f"(default: {exodusweb.DEFAULT_DELAY})")
     p_be.add_argument("--max-pages", type=int, default=0,
-                      help="limiter le nombre de pages de liste lues par application")
+                      help="limit the number of list pages read per application")
     p_be.add_argument("--max-versions", type=int, default=0,
-                      help="limiter le nombre de versions distinctes récupérées, "
-                           "les plus récentes d'abord")
+                      help="limit the number of distinct versions fetched, "
+                           "most recent first")
     p_be.set_defaults(func=cmd_backfill_exodus)
 
-    p_store = sub.add_parser("store", help="store append-only")
+    p_store = sub.add_parser("store", help="append-only store")
     store_sub = p_store.add_subparsers(dest="store_command", required=True)
-    p_ing = store_sub.add_parser("ingest", help="lire des snapshots JSONL et les ajouter")
+    p_ing = store_sub.add_parser("ingest", help="read JSONL snapshots and add them")
     p_ing.add_argument("input", nargs="?", default="-")
     p_ing.add_argument("--write", action="store_true")
     p_ing.set_defaults(func=cmd_store_ingest)
 
-    p_diff = sub.add_parser("diff", help="deltas entre snapshots consécutifs")
+    p_diff = sub.add_parser("diff", help="deltas between consecutive snapshots")
     _scope(p_diff)
     p_diff.set_defaults(func=cmd_diff)
 
@@ -1225,110 +1094,104 @@ def build_parser() -> argparse.ArgumentParser:
     for extension in entry_points(group="apklab.commands"):
         extension.load()(sub)
 
-    p_an = sub.add_parser("analyze", help="analyser un APK ou un XAPK déposé à la main")
-    p_an.add_argument("apk", help="chemin du fichier .apk ou .xapk")
-    p_an.add_argument("--slug", required=True, help="slug du corpus auquel il appartient")
+    p_an = sub.add_parser("analyze", help="analyze a local APK or XAPK")
+    p_an.add_argument("apk", help="path to the .apk or .xapk file")
+    p_an.add_argument("--slug", required=True, help="corpus slug the file belongs to")
     p_an.add_argument("--compare", action="store_true",
-                      help="confronter au snapshot Exodus de la même version")
+                      help="compare with the Exodus snapshot of the same version")
     p_an.add_argument("--size-scope", default="single-apk",
                       choices=["single-apk", "merged-xapk", "base-only"],
-                      help="périmètre auquel se rapporte le poids")
+                      help="what the measured size covers")
     p_an.add_argument("--acquisition", default="manual",
                       choices=["manual", "apkpure", "google-play"],
-                      help="origine du binaire analysé")
+                      help="where the analyzed binary comes from")
     p_an.add_argument("--without-signatures", action="store_true",
-                      help="analyser sans catalogue, sans chercher de pisteurs")
-    p_an.add_argument("--write", action="store_true", help="écrire sur le disque")
+                      help="analyze without a catalog, without searching for trackers")
+    p_an.add_argument("--write", action="store_true", help="write to disk")
     p_an.set_defaults(func=cmd_analyze)
 
-    p_pj = sub.add_parser("project", help="dériver les fiches compare/*.json du site")
+    p_pj = sub.add_parser("project", help="update the site's compare/*.json files")
     _scope(p_pj)
     p_pj.add_argument("--out", type=Path,
-                      help="répertoire des fiches (défaut : "
+                      help="directory of the site files (default: "
                            f"<site-repo>/{corpus.COMPARE_RELDIR})")
     p_pj.add_argument("--force", action="store_true",
-                      help="écrire même si la fiche du site est plus récente")
+                      help="write even if the site file is more recent")
     p_pj.set_defaults(func=cmd_project)
 
     p_ex = sub.add_parser("export",
-                          help="dataset dérivé, un document par application")
+                          help="private dataset, one document per application")
     _scope(p_ex)
     p_ex.add_argument("--out", type=Path,
-                      help=f"répertoire de sortie (défaut : {_court(DIST_ROOT)})")
+                      help=f"output directory (default: {_shorten(DIST_ROOT)})")
     p_ex.add_argument("--allow-outside", action="store_true",
-                      help="autoriser une sortie hors du dépôt privé — le dataset "
-                           "n'est pas publié, décision 12")
+                      help="allow an output outside the private repository, although "
+                           "the dataset is not published")
     p_ex.set_defaults(func=cmd_export)
 
     p_pub = sub.add_parser("publish",
-                           help="projection publique du dataset, à déposer sur le site")
+                           help="public projection of the dataset, to deploy on the site")
     _scope(p_pub)
     p_pub.add_argument("--out", type=Path,
-                       help=f"répertoire de sortie (défaut : {_court(PUBLIC_ROOT)})")
+                       help=f"output directory (default: {_shorten(PUBLIC_ROOT)})")
     p_pub.set_defaults(func=cmd_publish)
 
-    p_sig = sub.add_parser("signatures", help="catalogue de signatures de pisteurs")
+    p_sig = sub.add_parser("signatures", help="tracker signature catalog")
     sig_sub = p_sig.add_subparsers(dest="signatures_command", required=True)
-    p_fetch = sig_sub.add_parser("fetch", help="récupérer le catalogue chez Exodus")
+    p_fetch = sig_sub.add_parser("fetch", help="fetch the catalog from Exodus")
     p_fetch.add_argument("--delay", type=float, default=exodusweb.DEFAULT_DELAY)
     p_fetch.add_argument("--write", action="store_true")
     p_fetch.set_defaults(func=cmd_signatures_fetch)
 
     p_cd = sub.add_parser("candidates",
-                          help="packages inconnus du catalogue, par prévalence")
+                          help="packages missing from the catalog, by prevalence")
     p_cd.add_argument("--min-apps", type=int, default=2,
-                      help="ne garder que les packages présents dans N applications "
-                           "(défaut : 2 — un singleton n'est pas une prévalence ; "
-                           "passer 1 pour la queue complète)")
+                      help="keep only packages found in at least N applications "
+                           "(default: 2; use 1 for the full tail)")
     p_cd.add_argument("--min-classes", type=int, default=candidates.MIN_CLASSES,
-                      help="plancher de bruit, en classes cumulées "
-                           f"(défaut : {candidates.MIN_CLASSES})")
+                      help="noise floor, in cumulated classes "
+                           f"(default: {candidates.MIN_CLASSES})")
     p_cd.add_argument("--only-endpoints", action="store_true",
-                      help="ne garder que les candidats corrélés à un endpoint du "
-                           "binaire — le signal le plus fort qu'un package sort sur "
-                           "le réseau")
+                      help="keep only candidates matching an endpoint of the binary, "
+                           "the strongest sign that a package uses the network")
     p_cd.add_argument("--top", type=int, default=20,
-                      help="nombre de candidats détaillés sur la sortie d'erreur")
-    p_cd.add_argument("--par", choices=("editeur", "package"), default="editeur",
-                      help="unité du classement sur la sortie d'erreur (défaut : "
-                           "editeur — Stripe pose 202 sous-packages pour une seule "
-                           "question ; `package` rend la vue plate, qui est celle où "
-                           "un statut se pose)")
+                      help="number of candidates listed on stderr")
+    p_cd.add_argument("--by", choices=("vendor", "package"), default="vendor",
+                      help="group the stderr ranking by vendor (`vendor`, the default) "
+                           "or by `package`, the unit a status applies to")
     p_cd.add_argument("--status", choices=[*candidates.STATUSES, "all"],
                       default="pending",
-                      help="statut affiché dans le classement de la sortie d'erreur "
-                           "(défaut : pending — un lot signé `rejected` n'a plus à "
-                           "être relu, et la plomberie Google masquait le reste)")
+                      help="status shown in the stderr ranking (default: pending)")
     p_cd.add_argument("--write", action="store_true",
-                      help="écrire candidates.json")
+                      help="write candidates.json")
     p_cd.set_defaults(func=cmd_candidates)
 
     p_ep = sub.add_parser("endpoints",
-                          help="hôtes du corpus classés, endpoints tiers par prévalence")
+                          help="classified hosts, third-party endpoints by prevalence")
     p_ep.add_argument("--only", choices=list(endpoints.CLASSES),
-                      help="ne garder qu'une classe dans le document de sortie")
+                      help="keep a single class in the output document")
     p_ep.add_argument("--top", type=int, default=25,
-                      help="nombre d'hôtes détaillés sur la sortie d'erreur")
-    p_ep.add_argument("--write", action="store_true", help="écrire endpoints.json")
+                      help="number of hosts listed on stderr")
+    p_ep.add_argument("--write", action="store_true", help="write endpoints.json")
     p_ep.set_defaults(func=cmd_endpoints)
 
     p_keys = sub.add_parser("keys",
-                            help="identifiants de compte SDK relevés dans les binaires")
+                            help="SDK account identifiers found in the binaries")
     p_keys.add_argument("--only-shared", action="store_true",
-                        help="ne garder que les identifiants présents dans plusieurs "
-                             "applications — donc probablement une valeur par défaut "
-                             "de bibliothèque et non un compte d'éditeur")
+                        help="keep only identifiers found in several applications, "
+                             "probably a library default rather than a vendor account")
     p_keys.add_argument("--top", type=int, default=30,
-                        help="nombre d'identifiants détaillés sur la sortie d'erreur")
-    p_keys.add_argument("--write", action="store_true", help="écrire keys.json")
+                        help="number of identifiers listed on stderr")
+    p_keys.add_argument("--write", action="store_true", help="write keys.json")
     p_keys.set_defaults(func=cmd_keys)
 
-    p_show = sub.add_parser("show", help="lire une série et ses deltas à l'œil")
-    p_show.add_argument("--app", help="limiter à un slug")
-    p_show.add_argument("--all", action="store_true", help="tout le corpus, une ligne par app")
+    p_show = sub.add_parser("show", help="read a series and its deltas")
+    p_show.add_argument("--app", help="limit to one slug")
+    p_show.add_argument("--all", action="store_true",
+                        help="the whole corpus, one line per application")
     p_show.set_defaults(func=cmd_show)
 
-    sub.add_parser("validate", help="valider les snapshots contre le schéma") \
+    sub.add_parser("validate", help="validate snapshots against the schema") \
         .set_defaults(func=cmd_validate)
 
     return parser

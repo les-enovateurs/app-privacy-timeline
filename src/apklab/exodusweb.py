@@ -1,8 +1,4 @@
-"""Accès réseau aux rapports Exodus : délai de politesse, reprise, cache par id.
-
-Seul module du backfill Exodus à sortir de la machine. Le parsing est dans
-backfill_exodus, qui n'a jamais besoin du réseau pour être testé.
-"""
+"""Network access to Exodus reports: polite delay, retries, cache by report id."""
 
 from __future__ import annotations
 
@@ -17,14 +13,11 @@ BASE = "https://reports.exodus-privacy.eu.org"
 LIST_URL = BASE + "/fr/reports/search/{handle}/?page={page}"
 REPORT_URL = BASE + "/fr/reports/{report_id}/"
 
-# Le contact est dans l'agent : la collecte est identifiable et joignable, condition
-# minimale pour scraper un service associatif qu'on ne veut pas gêner.
-USER_AGENT = ("umd-apk-lab/0.1 (recherche Unlock My Data ; "
+# Exodus is run by a non-profit: say who is collecting and where to reach them.
+USER_AGENT = ("umd-apk-lab/0.1 (Unlock My Data research; "
               "https://github.com/les-enovateurs/unlock-my-data)")
 
-# Deux secondes entre deux requêtes. Mesuré : une dizaine de requêtes rapprochées
-# suffisent à déclencher le 429 de leur nginx. Le backfill se lance une fois puis se
-# complète à la marge, sa durée n'est pas le critère.
+# In seconds. About ten requests in quick succession are enough to trigger a 429.
 DEFAULT_DELAY = 2.0
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 MAX_ATTEMPTS = 4
@@ -49,14 +42,10 @@ def _urlopen(url: str, timeout: float) -> str:
 
 @dataclass
 class Client:
-    """Un client par run. Le cache lui survit, le délai non.
+    """One client per run, on a cache that outlives it.
 
-    Le cache est la clé de la reprise : un id de rapport est immuable chez Exodus, son
-    détail est donc mis en cache définitivement et jamais re-téléchargé. Une interruption
-    au milieu de 131 applications ne coûte que les pages de liste au relancement.
-
-    Les pages de liste, elles, ne sont pas mises en cache : elles bougent à chaque
-    nouveau scan, et les servir depuis le disque ferait manquer les versions récentes.
+    Reports are cached for good, which makes an interrupted backfill cheap to resume. List
+    pages never are: they change with every new scan.
     """
     cache_dir: Path
     delay: float = DEFAULT_DELAY
@@ -67,7 +56,7 @@ class Client:
     _last_at: float = 0.0
 
     def get(self, url: str) -> str:
-        """Une requête hors rapport — l'API des signatures — au même rythme que le reste."""
+        """Fetch any other URL (the signatures API) at the same polite pace, uncached."""
         return self._get(url)
 
     def list_page(self, handle: str, page: int = 1) -> str:
@@ -80,8 +69,7 @@ class Client:
             return path.read_text("utf-8")
         html = self._get(REPORT_URL.format(report_id=report_id))
         path.parent.mkdir(parents=True, exist_ok=True)
-        # Écriture par fichier temporaire puis renommage : un Ctrl-C au mauvais moment
-        # laisserait sinon un HTML tronqué en cache, que rien ne re-téléchargerait jamais.
+        # Write then rename: a truncated page left by Ctrl-C would never be fetched again.
         tmp = path.with_suffix(".part")
         tmp.write_text(html, "utf-8")
         tmp.replace(path)
@@ -95,17 +83,16 @@ class Client:
                 return self.fetch(url, self.timeout)
             except urllib.error.HTTPError as exc:
                 if exc.code == 404:
-                    raise NotFound(f"404 sur {url}") from exc
+                    raise NotFound(f"404 on {url}") from exc
                 if exc.code not in RETRY_STATUSES or attempt == MAX_ATTEMPTS:
-                    raise HttpError(f"HTTP {exc.code} sur {url}") from exc
+                    raise HttpError(f"HTTP {exc.code} on {url}") from exc
             except urllib.error.URLError as exc:
                 if attempt == MAX_ATTEMPTS:
-                    raise HttpError(f"{exc.reason} sur {url}") from exc
-            # Recul exponentiel : un 429 signifie qu'on est déjà trop rapide, réessayer
-            # au même rythme ne ferait qu'aggraver le blocage.
+                    raise HttpError(f"{exc.reason} on {url}") from exc
+            # Back off exponentially: a 429 means we are already too fast.
             self.stats["retries"] += 1
             self.sleep(self.delay * 2 ** attempt)
-        raise HttpError(f"échec après {MAX_ATTEMPTS} tentatives sur {url}")
+        raise HttpError(f"failed after {MAX_ATTEMPTS} attempts on {url}")
 
     def _wait(self) -> None:
         remaining = self._last_at + self.delay - time.monotonic()

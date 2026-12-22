@@ -1,8 +1,4 @@
-"""Lecture de l'historique git du site.
-
-`--follow` a été retiré le 2026-09-09 : il inventait des révisions par similarité et en
-perdait de vraies. Ces tests verrouillent les deux côtés du remède.
-"""
+"""Reading the site's git history, without the false and lost revisions of `--follow`."""
 
 import pytest
 
@@ -14,9 +10,8 @@ FNAC = "public/data/compare/fnac.json"
 CARREFOUR = "public/data/compare/carrefour.json"
 
 
-def fiche(handle: str, version: str) -> str:
-    """Une fiche du site. Deux fiches ne diffèrent que par deux valeurs : c'est cette
-    quasi-identité qui trompait la détection de renommage de `--follow`."""
+def site_page(handle: str, version: str) -> str:
+    """A site record. Near-identical records are what misled `--follow`."""
     return ('{"app_name": "X", "handle": "%s", "version": "%s", '
             '"report_date": "2026-01-01T00:00:00.000Z", '
             '"permissions": ["android.permission.INTERNET"], "trackers": [12, 49]}'
@@ -25,98 +20,77 @@ def fiche(handle: str, version: str) -> str:
 
 @pytest.fixture
 def repo(tmp_path):
-    """Trois commits sur une même fiche, sans renommage — la forme réelle du dépôt du
-    site, où `git log --diff-filter=R` sur `compare/*.json` ne rend aucun renommage."""
+    """Three commits on the same record, with no rename."""
     init_repo(tmp_path)
     compare = tmp_path / "public" / "data" / "compare"
     compare.mkdir(parents=True)
     for version in ("1.0", "1.1", "1.2"):
-        (compare / "carrefour.json").write_text(fiche("com.carrefour", version), "utf-8")
+        (compare / "carrefour.json").write_text(site_page("com.carrefour", version), "utf-8")
         git(tmp_path, "add", "-A")
-        git(tmp_path, "commit", "-q", "-m", f"maj {version}")
+        git(tmp_path, "commit", "-q", "-m", f"update {version}")
     return tmp_path
 
 
-def test_revisions_ordre_chronologique(repo):
+def test_revisions_are_in_chronological_order(repo):
     revs = revisions(repo, CARREFOUR)
     assert len(revs) == 3
     assert [r.authored_at for r in revs] == sorted(r.authored_at for r in revs)
 
 
-def test_revisions_rend_un_chemin_utilisable_par_git_show(repo):
-    """Le chemin est lu de `--name-only` et non supposé : sans `--follow` il vaut
-    toujours celui d'aujourd'hui, mais le lire garde le code juste si une fiche est un
-    jour réellement déplacée."""
+def test_revisions_carry_the_path_of_the_file(repo):
     revs = revisions(repo, CARREFOUR)
     assert [r.path for r in revs] == [CARREFOUR] * 3
 
 
-def test_blob_lisible_a_chaque_revision(repo):
-    """Régression : un séparateur \\x00 passé en argv fait échouer execve, et aucune
-    révision n'est lisible."""
+def test_the_blob_is_readable_at_every_revision(repo):
     for rev in revisions(repo, CARREFOUR):
         assert b'"handle": "com.carrefour"' in blob(repo, rev.sha, rev.path)
 
 
-def test_fichier_inconnu_rend_une_liste_vide(repo):
-    assert revisions(repo, "public/data/compare/jamais-committe.json") == []
+def test_an_unknown_file_has_no_revisions(repo):
+    assert revisions(repo, "public/data/compare/never-committed.json") == []
 
 
-def test_blob_absent_leve_git_error(repo):
+def test_a_missing_blob_raises_git_error(repo):
     rev = revisions(repo, CARREFOUR)[0]
     with pytest.raises(GitError):
-        blob(repo, rev.sha, "public/data/compare/jamais-committe.json")
+        blob(repo, rev.sha, "public/data/compare/never-committed.json")
 
 
-def test_head_court(repo):
+def test_head_is_a_short_hash(repo):
     assert len(head(repo)) >= 7
 
 
-# ------------------------------------------------- ce que le retrait de --follow répare
+# ------------------------------------------------- why --follow is not used
 
 @pytest.fixture
-def repo_deux_fiches(tmp_path):
-    """Une fiche créée, puis une seconde quasi identique créée plus tard.
-
-    C'est la forme qui trompait `--follow` : les fiches Exodus ne diffèrent que par
-    quelques valeurs, sa détection de similarité concluait au renommage, et la première
-    révision de `carrefour.json` rendait le blob de `fnac.json`. 94 révisions du corpus
-    étaient dans ce cas.
-    """
+def two_page_repo(tmp_path):
+    """A record replaced by a near-identical one, which `--follow` took for a rename."""
     init_repo(tmp_path)
     compare = tmp_path / "public" / "data" / "compare"
     compare.mkdir(parents=True)
 
-    (compare / "fnac.json").write_text(fiche("fr.fnac.com", "5.5.2"), "utf-8")
+    (compare / "fnac.json").write_text(site_page("fr.fnac.com", "5.5.2"), "utf-8")
     git(tmp_path, "add", "-A")
-    git(tmp_path, "commit", "-q", "-m", "ajout de comparatif")
+    git(tmp_path, "commit", "-q", "-m", "add a record")
 
     (compare / "fnac.json").unlink()
-    (compare / "carrefour.json").write_text(fiche("com.carrefour", "23.0.0"), "utf-8")
+    (compare / "carrefour.json").write_text(site_page("com.carrefour", "23.0.0"), "utf-8")
     git(tmp_path, "add", "-A")
-    git(tmp_path, "commit", "-q", "-m", "remplacement")
+    git(tmp_path, "commit", "-q", "-m", "replace it")
     return tmp_path
 
 
-def test_aucune_revision_inventee_par_similarite(repo_deux_fiches):
-    """Sans `--follow`, l'histoire de carrefour.json commence à carrefour.json. La série
-    ne démarre plus sur les permissions d'une autre application."""
-    revs = revisions(repo_deux_fiches, CARREFOUR)
+def test_no_revision_is_borrowed_from_a_similar_file(two_page_repo):
+    revs = revisions(two_page_repo, CARREFOUR)
 
     assert len(revs) == 1
-    assert b'"handle": "com.carrefour"' in blob(repo_deux_fiches, revs[0].sha,
+    assert b'"handle": "com.carrefour"' in blob(two_page_repo, revs[0].sha,
                                                 revs[0].path)
 
 
-def test_aucune_revision_perdue(repo_deux_fiches):
-    """L'autre moitié du défaut, la plus grave parce qu'elle ne se voit pas : `--follow`
-    rendait moins de révisions que `git log` nu sur 42 fiches réelles, et **zéro** sur
-    dix d'entre elles — leurs applications sortaient « aucun snapshot » sans erreur.
-
-    Le compte doit être celui de `git log` nu, ni plus ni moins — pour chaque fiche, y
-    compris celle dont l'histoire comporte une suppression.
-    """
+def test_no_revision_is_lost(two_page_repo):
+    """`--follow` dropped real revisions without an error. Plain `git log` is the reference."""
     for relpath in (FNAC, CARREFOUR):
-        attendu = [l for l in git(repo_deux_fiches, "log", "--format=%H", "--",
-                                  relpath).splitlines() if l.strip()]
-        assert len(revisions(repo_deux_fiches, relpath)) == len(attendu), relpath
+        expected = git(two_page_repo, "log", "--format=%H", "--", relpath).split()
+        assert len(revisions(two_page_repo, relpath)) == len(expected), relpath

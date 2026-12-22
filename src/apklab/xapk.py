@@ -1,9 +1,7 @@
-"""Explosion d'un XAPK APKPure en ses parts. Pure manipulation de zip, aucun réseau.
+"""Split an APKPure XAPK into its parts. Zip handling only, no network.
 
-Un XAPK est un zip qui contient plusieurs APK : le base et ses splits de configuration.
-Mesuré le 2026-09-09, APKPure sert du XAPK pour **tout**, pas seulement pour les grosses
-applications — la calculatrice de Simple Mobile Tools, 7 Mo, en arrive avec dix-neuf
-parts. La fusion n'est donc pas un cas particulier à traiter, c'est le cas courant.
+A XAPK is a zip holding several APKs: the base and its configuration splits. APKPure
+serves small apps this way too, so merging parts is the common case, not an exception.
 """
 
 from __future__ import annotations
@@ -17,8 +15,7 @@ from pathlib import Path, PurePosixPath
 
 MANIFEST_NAME = "manifest.json"
 
-# Préfixes de nom de split, dans les deux conventions rencontrées. Utilisés seulement en
-# secours : le manifeste du XAPK désigne le base explicitement.
+# Fallback only: the XAPK manifest names the base explicitly.
 SPLIT_PREFIXES = ("config.", "split_config.", "split_")
 
 CONFIG_PREFIXES = ("split_config.", "config.")
@@ -45,18 +42,12 @@ class Bundle:
 
     @property
     def parts(self) -> list[Path]:
-        """Le base d'abord : c'est de lui que la fusion tire l'identité."""
+        """The base comes first: merging takes the app's identity from it."""
         return [self.base, *self.splits]
 
 
 def is_xapk(path: Path) -> bool:
-    """Vrai si l'archive contient des APK. Le suffixe ne décide pas.
-
-    Un APK est lui-même un zip, mais il ne contient jamais de membre `.apk` : le test
-    porte donc sur le contenu et un `.apk` renommé en `.xapk`, ou l'inverse, est traité
-    pour ce qu'il est. C'est apkeep qui choisit le suffixe, et un dépôt manuel n'a
-    aucune raison de respecter sa convention.
-    """
+    """True if the archive contains APKs. Content decides, not the suffix."""
     if not zipfile.is_zipfile(path):
         return False
     with zipfile.ZipFile(path) as archive:
@@ -96,13 +87,10 @@ def _config_kind(qualifier: str) -> tuple[str, str | None]:
 
 
 def explode(path: Path, dest: Path) -> Bundle:
-    """Extrait les APK d'un XAPK dans `dest` et désigne le base.
+    """Extract a XAPK's APKs into `dest` and identify the base.
 
-    Seuls les membres `.apk` et le manifeste sont extraits, sous leur nom de base. Deux
-    raisons : un XAPK peut embarquer des `Android/obb/*` de plusieurs gigaoctets qui ne
-    portent aucun fait cherché ici, et n'extraire que des noms de fichier aplatis retire
-    tout intérêt à un chemin de membre malveillant (`../`, chemin absolu) sans avoir à
-    s'en défendre.
+    Only `.apk` members are written, under their bare file name: `Android/obb/*` can weigh
+    gigabytes and holds no fact we need, and flattening defuses hostile member paths.
     """
     dest.mkdir(parents=True, exist_ok=True)
     manifest: dict | None = None
@@ -117,31 +105,28 @@ def explode(path: Path, dest: Path) -> Bundle:
                 manifest = _manifest(archive.read(info))
             elif name.endswith(".apk"):
                 if name in apks:
-                    raise XapkError(f"deux membres nommés {name} dans {path.name}")
+                    raise XapkError(f"two members named {name} in {path.name}")
                 target = dest / name
                 with archive.open(info) as source, target.open("wb") as out:
                     shutil.copyfileobj(source, out)
                 apks[name] = target
 
     if not apks:
-        raise XapkError(f"aucun APK dans {path.name}")
+        raise XapkError(f"no APK in {path.name}")
 
     base = apks.pop(_base_name(manifest, apks))
     splits = [apks[name] for name in sorted(apks)]
-    # Le poids retenu est la somme des parts et non la taille du XAPK : `icon.png`, le
-    # manifeste et les en-têtes du zip sont l'emballage d'APKPure, pas l'application.
-    # Les compter ferait dépendre le poids publié du conditionnement du miroir. L'écart
-    # est mince — 2 484 octets sur les 155 Mo de Carrefour — mais il n'a pas de sens.
+    # Sum of the parts, not the XAPK size: icon, manifest and zip headers are the mirror's
+    # packaging, not the app.
     parts_bytes = base.stat().st_size + sum(p.stat().st_size for p in splits)
     return Bundle(base=base, splits=splits, manifest=manifest, parts_bytes=parts_bytes)
 
 
 def _manifest(raw: bytes) -> dict | None:
-    """Le manifeste du XAPK, ou rien. Son absence n'est pas une erreur.
+    """The XAPK manifest, or None: a missing or unreadable one is not an error.
 
-    Il n'est jamais une source de faits : sur Carrefour 23.6.0 il déclare 15 permissions
-    quand le manifeste du base en porte 36. C'est une fiche de présentation d'APKPure,
-    utile pour désigner le base, pas pour décrire l'application.
+    Only good for finding the base, never a source of facts: it can list fewer permissions
+    than the base APK's own manifest.
     """
     try:
         doc = json.loads(raw)
@@ -151,18 +136,11 @@ def _manifest(raw: bytes) -> dict | None:
 
 
 def _base_name(manifest: dict | None, apks: dict[str, Path]) -> str:
-    """Le nom du membre qui est le base.
+    """Name of the member that is the base.
 
-    Le manifeste le désigne par `split_apks[].id == "base"`, et c'est la seule méthode
-    fiable : APKPure nomme le base d'après le paquet — `com.carrefour.fid.android.apk` —
-    et non `base.apk`, et ses splits `config.arm64_v8a.apk` et non
-    `split_config.arm64_v8a.apk`. Chercher un nom ou un préfixe fixe ne trouverait ni
-    l'un ni l'autre.
-
-    À défaut de manifeste, deux replis : l'unique membre qui ne porte pas de préfixe de
-    split, puis le plus gros. Le base porte tout le dex de l'application — 145 Mo contre
-    17 Mo pour le split natif de Carrefour, 5 Mo contre 200 Ko pour les splits de langue
-    de la calculatrice — l'écart n'est jamais serré.
+    Only the manifest is reliable (`split_apks[].id == "base"`): APKPure names the base after
+    the package, not `base.apk`. Without it, take the only member without a split prefix,
+    then the largest, since the base carries the app's dex.
     """
     for entry in (manifest or {}).get("split_apks") or []:
         if isinstance(entry, dict) and entry.get("id") == "base":
@@ -170,7 +148,7 @@ def _base_name(manifest: dict | None, apks: dict[str, Path]) -> str:
             if name in apks:
                 return name
 
-    nus = [name for name in apks if not name.startswith(SPLIT_PREFIXES)]
-    if len(nus) == 1:
-        return nus[0]
+    unprefixed = [name for name in apks if not name.startswith(SPLIT_PREFIXES)]
+    if len(unprefixed) == 1:
+        return unprefixed[0]
     return max(apks, key=lambda name: apks[name].stat().st_size)
